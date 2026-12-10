@@ -1,9 +1,9 @@
 # issue_174 — Specification
 
-> **Status: draft.** Owner decisions D1–D4 below are open; each lists a
-> recommended default. Risk: **medium** for findings-only review (new webhook
-> trigger that runs agents on the Helm host), **high** if D2 allows
-> remediation (Helm pushes commits to a branch it did not create).
+> **Status: ready.** Implements [ADR-048](../decisions/048-ad-hoc-pr-review-item.md)
+> (Accepted 2026-12-10, decided by the owner: D1–D4 as recommended). Risk:
+> **high** (new webhook trigger that runs agents on the Helm host, and
+> opt-in remediation that pushes to a branch Helm did not create).
 
 ## Context
 
@@ -127,22 +127,21 @@ never reported as passed.
   head: Helm says so in the summary and never reports clean.
 - Helm never merges, approves or requests changes as a GitHub review.
 
-## Decisions for the owner
+## Decisions taken by the owner (2026-12-10)
 
-- **D1 — Trigger labels.** Recommended: `helm:review` to request and
-  `helm:review-fix` to allow remediation. Neither collides with the
+- **D1 — Trigger labels.** `helm:review` requests a review and
+  `helm:review-fix` allows remediation. Neither collides with the
   `helm:<stage>` labels Helm uses on Linear.
-- **D2 — Remediation on ad-hoc PRs.** Recommended: findings-only by default,
-  with remediation only while `helm:review-fix` is present. The alternative
-  is findings-only with no remediation in this item at all, which would lower
-  the risk to medium. Remediation pushes from the Helm host to a branch the
-  owner may still be editing on another machine.
-- **D3 — Budget on re-request.** Recommended: removing and re-adding
-  `helm:review` does not reset the lifetime budget (same as ADR-042). An
-  explicit operator endpoint resets it.
-- **D4 — Does this need an ADR?** Recommended: yes, a short ADR for the
-  "review item" kind (no tracker, no spec, a branch Helm did not create) and
-  the label trust rule, accepted before the plan.
+- **D2 — Remediation on ad-hoc PRs.** Findings-only by default. Remediation
+  runs only while `helm:review-fix` is present. It pushes from the Helm host
+  to a branch the owner may still be editing on another machine, so the owner
+  pulls before continuing.
+- **D3 — Budget on re-request.** Removing and re-adding `helm:review` does
+  not reset the lifetime budget (same as ADR-042). Only an explicit operator
+  action resets it.
+- **D4 — ADR.** [ADR-048](../decisions/048-ad-hoc-pr-review-item.md) records
+  the review item kind and the label trust rule, and is accepted before the
+  plan.
 
 ## Acceptance Criteria
 
@@ -184,7 +183,7 @@ Each criterion is covered by an automated test unless marked *manual*.
    label.
 10. **Unavailable reviewer.** A reviewer timeout or missing head evidence
     yields an "unavailable" summary and never adds `ready-for-human-review`.
-11. **Remediation opt-in** (if D2 keeps it). With `helm:review-fix`, the loop
+11. **Remediation opt-in** (D2). With `helm:review-fix`, the loop
     runs remediation and re-review under the existing stop rules. Without the
     label, the remediation specialist is never dispatched.
 12. **Budget.** Passes increment the item's ledger. When the budget or the
