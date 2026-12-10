@@ -133,7 +133,9 @@ The record:
 | `owner`, `repo`, `prNumber` | The PR (record key). |
 | `productSlug`, `externalId`, `artifact` | Owner of the PR in Helm: `impl`, `spec`, `plan`, or `review` (a #174 review item). |
 | `headSha` | The PR's current head as Helm last learned it (queue, `synchronize`, own push). |
-| `lifecycle` | Incremented on every `synchronize` that is not Helm's own push. |
+| `lifecycle` | Incremented on every new `synchronize` that is not Helm's own push. |
+| `lifecycleStart` | The push that started the current lifecycle: `{ before, after }`. |
+| `handledDeliveries` | The last 100 `X-GitHub-Delivery` ids of `synchronize` events applied to this record. |
 | `generation` | Latest pass generation for this PR. |
 | `state` | `pending`, `success` or `failure`. |
 | `reason` | Failure reason code (below), or why the record is `pending`. |
@@ -330,7 +332,20 @@ state. The single API process is the only writer, as for `JobStore`.
     record implies. If the pass already completed clean at that SHA, the
     record is `success` with `reviewedSha === headSha`. The reconcile then
     keeps the `success` status and the label, and no pass is scheduled.
-  - **Foreign push.** Every other event increments `lifecycle`, so the open
+  - **Redelivery.** Before any change, an event is dropped if either:
+    - its `X-GitHub-Delivery` id is in `handledDeliveries` (GitHub keeps the
+      id on a redelivery); or
+    - its `after` equals the record's `headSha` and its `before` and
+      `after` equal `lifecycleStart`: a second delivery of the push that
+      started the current lifecycle.
+
+    A dropped event only enqueues `reconcileMirrors` and never changes the
+    lifecycle, the record or the schedule. A real return to an earlier SHA
+    (A → B → A) is not dropped: when it arrives `headSha` is B, not A.
+    Each applied event records its delivery id in the same atomic write as
+    its record change.
+  - **Foreign push.** Every other event increments `lifecycle`, sets
+    `lifecycleStart`, so the open
     pass, if any, is unbound and its result will be superseded. The record
     becomes `pending` with reason `new_head`.
 
@@ -593,7 +608,7 @@ it cannot know whether the pass is approved.
 
 | Test file | What it covers | Criteria |
 | --- | --- | --- |
-| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). A push back to a SHA whose `mirror` entry already says `pending`, after another PR set `success` there, still sends a fresh `pending` write. After a remediation push, a failing `pending` write for the new head holds the pass: no reviewer runs, the record stays `pending` over an earlier `success`, and the outbox replay resumes once the write succeeds. A crash simulated after a record mutation and before its reconcile (an older `success` and label on GitHub) is repaired by the startup sweep from `mirror.dirty`. `head_unverified` writes no status on completion, on sweep retries or after a simulated restart. Own push with the webhook before and after the pass's next `onReviewHead` (delayed webhook): neither ordering changes the lifecycle, and the pass's clean result is applied. An own-push webhook delivered after the pass completed clean at that SHA consumes the entry, and the `success` status, the label and the record are unchanged, with no new dispatch. An own-push entry is consumed by its first matching `synchronize`; a later push back to that SHA, or an event with another `before`, starts a new lifecycle and the running pass's clean result is superseded. Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
+| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). A push back to a SHA whose `mirror` entry already says `pending`, after another PR set `success` there, still sends a fresh `pending` write. After a remediation push, a failing `pending` write for the new head holds the pass: no reviewer runs, the record stays `pending` over an earlier `success`, and the outbox replay resumes once the write succeeds. A redelivered foreign `synchronize` (same delivery id, or a second delivery of the push that started the lifecycle) changes nothing and queues nothing, even after the pass for that lifecycle completed `success`, while A → B → A still starts three lifecycles. A crash simulated after a record mutation and before its reconcile (an older `success` and label on GitHub) is repaired by the startup sweep from `mirror.dirty`. `head_unverified` writes no status on completion, on sweep retries or after a simulated restart. Own push with the webhook before and after the pass's next `onReviewHead` (delayed webhook): neither ordering changes the lifecycle, and the pass's clean result is applied. An own-push webhook delivered after the pass completed clean at that SHA consumes the entry, and the `success` status, the label and the record are unchanged, with no new dispatch. An own-push entry is consumed by its first matching `synchronize`; a later push back to that SHA, or an event with another `before`, starts a new lifecycle and the running pass's clean result is superseded. Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
 | `review-approval-store.test.ts` (new) | Path validation, atomic writes, per-PR serialization, single assignment of a generation's result, `superseded` cap. | 7, 8, 10 |
 | `webhooks.test.ts` (extended) | Foreign `synchronize` (any sender, including a login in `ORCHESTRATOR_SENDER_LOGINS`): `pending` on the new head, label removed, and a dispatch is scheduled, or held in the outbox while a pass runs and replayed when that job ends. With the item outside its review stage the record stays `pending`. Own push (matching `before` and `sha`): no lifecycle change. `labeled` from a foreign sender: removal and one comment (second occurrence updates it). From Helm's login with a `success` record: kept. Without one: removed, no comment. Other labels and PRs Helm does not handle are ignored. | 5, 6, 9 |
 | `webhook-parser.test.ts` (extended) | The `pull_request_labeled` variant; the existing variants are unchanged. | 6 |
