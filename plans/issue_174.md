@@ -1,8 +1,9 @@
 # issue_174 — Implementation Plan
 
-> **Status: draft.** Implements [specs/issue_174.md](../specs/issue_174.md)
+> **Status: ready.** Implements [specs/issue_174.md](../specs/issue_174.md)
 > under [ADR-048](../decisions/048-ad-hoc-pr-review-item.md) (Accepted
-> 2026-12-10). Nothing is implemented yet and no code PR exists in
+> 2026-12-10). Approved by the owner on 2026-12-10 after review (see the
+> PR's review disposition). Nothing is implemented yet and no code PR exists in
 > `lhpaul/helm`. Code references are to `lhpaul/helm` `develop` as read on
 > 2026-12-10.
 
@@ -158,11 +159,15 @@ uses this product and **the PR's own repo** for every GitHub call, never
   both add the label and A's event arrives late, the grant goes to B's
   application, which B was entitled to make anyway.
 - **From the API**, per the spec's ordering:
-  - Label absent: record the echo marker, add the label, then read
-    `latestLabelApplication`. Bind only if the latest application's actor is
-    `helmLogin()`, it was created after the request started, and no
-    `unlabeled` follows. Otherwise fail closed: no grant, no pass, `409`
-    (spec criterion 19, API race).
+  - Label absent: the whole sequence runs under the item lock, so two API
+    calls for one PR never interleave. Record the echo marker, add the
+    label, then read the label's issue events.
+  - Bind only if, since the call started, there is **exactly one**
+    `labeled` event for `helm:review`, its actor is `helmLogin()`, and no
+    `unlabeled` event follows it.
+  - Anything else is ambiguous, for example a person using the same login
+    who removed and re-added the label during the call. In that case it
+    fails closed: no grant, no pass, `409` (spec criterion 19, API race).
   - Label present: bind to the latest application observed at request time.
   - The grant stores `{ source: 'operator', eventId, grantedAt }`.
 - **Validity check**, before any granting action: the PR is open, the label
@@ -182,8 +187,10 @@ lock and implements the spec's state rule:
 
 1. Read the PR state and the item.
 2. **Cleanup** (always, even for ended items, whatever the trigger):
-   - remove `ready-for-human-review` if the head changed since the last
-     clean pass, the label is absent or the PR is closed;
+   - remove `ready-for-human-review` if the head or base changed since the
+     last clean pass, the label is absent or the PR is closed;
+   - **label absent or PR closed**: clear the grant and drop `queued`,
+     whichever application was bound (spec criteria 16 and 17);
    - **revalidation failure**: if the bound application is no longer the
      latest, drop `queued` and clear the grant. If the grantee's permission
      was revoked, or its lookup fails, also remove `helm:review` and comment
@@ -206,13 +213,16 @@ nothing.
 | --- | --- |
 | A new grant on a label application | `label:<eventId>` |
 | An API call | `api:<uuid>`, generated per call |
-| A head change while granted: the current head differs from the item's `lastSeenHead` (`synchronize`, or found during reconciliation) | `head:<sha>#<seq>`, where `seq` increments on every head change |
+| A range change while granted: the current head SHA or base SHA differs from the item's `lastSeenRange` (`synchronize`, `edited` with a base change, or found during reconciliation) | `range:<base>..<head>#<seq>`, where `seq` increments on every range change |
 | A recorded product decision or accepted finding | `decision:<id>` |
 
-`lastSeenHead` is updated on every reconciliation that reads the head, even
-without a grant. Repeated deliveries for the same head find no change and
-create nothing. A return to an earlier commit (A, then B, then A) is a
-change, so it gets a new `seq` and a pass.
+`lastSeenRange` (base SHA and head SHA) is updated on every reconciliation
+that reads the PR, even without a grant. Repeated deliveries for the same
+range find no change and create nothing. A return to an earlier commit (A,
+then B, then A) is a change, so it gets a new `seq` and a pass. So is
+re-targeting the PR to another base at the same head. The parser emits
+`pull_request` `edited` events that change the base as
+`pull_request_synchronized`, so they reach reconciliation.
 
 **Suppression for an in-flight head.** An explicit request (label
 application or API call) whose current head already has a queued or running
@@ -315,7 +325,10 @@ is not called for review items, so its error handling is never reached
 - **Parser:** new `NormalizedEvent` variants `pull_request_labeled` and
   `pull_request_unlabeled` (label name, sender, base and head repo, PR
   number) and `pull_request_closed` (closed and not merged). Closed and
-  merged keeps emitting `pull_request_merged`.
+  merged keeps emitting `pull_request_merged`. An `edited` event whose
+  `changes.base` is set emits `pull_request_synchronized` for non-`helm/`
+  branches, so a re-target reaches reconciliation. Other `edited` events
+  stay `unknown`.
 - **Route:**
   - Read `X-GitHub-Delivery`, and skip a delivery already in the item's
     `handledDeliveries` (spec criterion 1).
@@ -377,8 +390,8 @@ is not called for review items, so its error handling is never reached
 
 | Test file | What it covers | Criteria |
 | --- | --- | --- |
-| `review-items.test.ts` | Reconcile: granting vs cleanup, request keys, queue, follow-up, re-request, stale clean, cancel, end, startup sweep. Job completion, a delayed `unlabeled` and the startup sweep queue nothing on their own. Repeated deliveries for one head create one pass, and A → B → A creates three. An API call or a label re-add while a pass for the current head is queued or running creates nothing. A decision during a running same-head pass creates one follow-up, and during a queued one creates none. Uses a fake GitHub client with scripted label events, permission responses and failures. | 1, 10–14, 16, 17, 20, 21 |
-| `review-grants.test.ts` | Binding from label events and the API. The triage re-add ordering, a same-actor remove and re-add with a delayed older event (one grant, one pass), two authorized actors with a delayed event (one grant, credited to the latest actor), the API race, delayed removal. Permission revoked and failed lookups clear the grant, remove the label and comment once. | 2, 4, 12, 18, 19 |
+| `review-items.test.ts` | Reconcile: granting vs cleanup, request keys, queue, follow-up, re-request, stale clean, cancel, end, startup sweep. Job completion, a delayed `unlabeled` and the startup sweep queue nothing on their own. Removing the label or closing the PR clears the grant and drops queued work. A base re-target at the same head removes the ready label and queues one pass. Repeated deliveries for one head create one pass, and A → B → A creates three. An API call or a label re-add while a pass for the current head is queued or running creates nothing. A decision during a running same-head pass creates one follow-up, and during a queued one creates none. Uses a fake GitHub client with scripted label events, permission responses and failures. | 1, 10–14, 16, 17, 20, 21 |
+| `review-grants.test.ts` | Binding from label events and the API. The triage re-add ordering, a same-actor remove and re-add with a delayed older event (one grant, one pass), two authorized actors with a delayed event (one grant, credited to the latest actor), the API race including a same-login remove and re-add during the call (fails closed), delayed removal. Permission revoked and failed lookups clear the grant, remove the label and comment once. | 2, 4, 12, 18, 19 |
 | `webhooks.test.ts` (extended) | New event handling, delivery dedupe, eligibility refusals and comments, other labels, comment authority on review items. Unchanged impl-path behaviour. | 1–3, 22 |
 | `webhook-parser.test.ts` (extended) | The three new variants; closed and merged unchanged. | 1, 16, 17 |
 | `reviews-route.test.ts` | `POST /api/reviews` ordering and echo, `401` without token, `4xx` cases; the list route. `parsePullRequestUrl` table: valid URL, trailing slash, other host, `http`, extra segments, query, fragment, `issues` instead of `pull`, zero, leading zero, huge number, invalid owner and repo, `.` and `..`. | 4, 23 |
