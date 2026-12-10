@@ -44,9 +44,15 @@ far:
   token (ADR-045) is a secondary trigger that applies the same label.
 - **Trust rule.** Agents run only when all of these hold: the base repo is a
   registered product's `code_repos` entry, the head lives in the same repo
-  (no forks), and the label sender has write, maintain or admin permission,
-  checked through the GitHub API at trigger time. A failed lookup refuses the
-  request. `helm/*` and `release/*` heads are refused.
+  (no forks), and a stored grant exists from someone with write, maintain or
+  admin permission. A label alone never grants anything, because GitHub's
+  triage role can add labels without write permission. `helm:review` and
+  `helm:review-fix` each need their own grant: the sender's permission,
+  checked through the GitHub API when the `labeled` event is handled, or the
+  operator through the API. Grants are re-checked before every pass,
+  including passes queued by new pushes. A revoked permission or a failed
+  lookup stops the pass (fails closed). `helm/*` and `release/*` heads are
+  refused.
 - Reviewers judge the PR title, body and diff against the code repo's
   `REVIEW.md` and the product knowledge. Spec- and plan-dependent checks are
   reported as not applicable, never as passed.

@@ -56,7 +56,7 @@ result is posted on the PR. Helm never merges.
 - Removing `helm:review` cancels a queued pass and stops further passes. A
   pass that is already running finishes and posts its result.
 
-### Eligibility (checked on every trigger, before any agent runs)
+### Eligibility (checked before any agent runs)
 
 1. The base repository is a `code_repos` entry of a product in the instance's
    registry. Otherwise Helm ignores the event and logs one line (no PR
@@ -64,16 +64,42 @@ result is posted on the PR. Helm never merges.
 2. The PR is open and its head branch lives in the same repository as its
    base. Fork PRs are refused, because reviewers run agents against the
    checked-out head.
-3. The user who added the label (`sender`) has write, maintain or admin
-   permission on the repository, checked through the GitHub API at trigger
-   time. Otherwise Helm comments once that the request was refused and
-   removes the label.
+3. The requester is authorized (see "Authorization" below). Otherwise Helm
+   comments once that the request was refused and removes the label.
 4. The head branch does not start with `helm/`. That prefix is reserved for
    Helm's own branches (`helm/spec/*`, `helm/plan/*`, `helm/impl/*` and any
    future ones), which belong to Helm's workflow. Helm comments that the
    request is refused and does nothing else.
 5. The head branch is not `release/*`, matching ADF's release exemption. Helm
    comments and does nothing else.
+
+### Authorization
+
+GitHub lets users with only the triage role add labels, so the presence of a
+label never authorizes anything by itself.
+
+- **Grants.** A `labeled` event for `helm:review` or `helm:review-fix` grants
+  that permission only if its `sender` has write, maintain or admin permission
+  on the repository, checked through the GitHub API when the event is
+  handled. An API request grants `helm:review` as the operator. Helm stores
+  each grant on the review item with the login and the time. A grant is
+  separate per label, and the order in which the labels are added does not
+  matter.
+- **Refusal.** A `labeled` event whose sender lacks permission, or whose
+  permission lookup fails, grants nothing. Helm comments once, removes that
+  label and leaves any earlier grant untouched.
+- **Revalidation.** Before every pass starts, including passes queued by a
+  `synchronize` event, Helm re-checks the current permission of each stored
+  grantee the pass depends on: the `helm:review` grant for any pass, plus the
+  `helm:review-fix` grant if the pass would remediate. An operator grant is
+  not re-checked through GitHub. If a check shows the permission was revoked,
+  or the lookup fails, the pass does not run (fails closed). Helm clears that
+  grant, removes the matching label and comments once. If only the
+  remediation grant fails, the pass runs findings-only.
+- **Removal.** Removing a label clears its grant. Re-adding it needs a new
+  grant.
+- Remediation runs only while `helm:review-fix` is present and has a valid
+  grant.
 
 ### Review item
 
@@ -117,8 +143,8 @@ never reported as passed.
   (`pull_request` `synchronize`) queues one pass for the latest head only. A
   pass for an outdated head that is still queued is dropped. A pass that is
   running finishes, and its result is marked as belonging to the old SHA.
-- **Remediation (opt-in, see D2).** With `helm:review-fix` also on the PR, the
-  loop runs as it does for tracked items: remediation pushes fix commits to
+- **Remediation (opt-in, see D2).** With `helm:review-fix` also on the PR and
+  a valid remediation grant (see "Authorization"), the loop runs as it does for tracked items: remediation pushes fix commits to
   the PR branch, then a re-review runs, under the same stop rules and
   budgets.
 - **Budget.** The ADR-042 ledger applies unchanged. `cyclesTotal` counts
@@ -137,11 +163,14 @@ never reported as passed.
 
 ### Outcome
 
+- **Label lifecycle.** Helm removes `ready-for-human-review` when a pass is
+  queued for the PR, whether from a new head or from an explicit request at
+  the same head. It adds the label only when a pass completes clean for the
+  head that is current at completion.
 - **Clean**, meaning no blocking findings at the current head: Helm adds
-  `ready-for-human-review`, as defined in Helm's `docs/review-labels.md`. A
-  new push removes it until the new head is clean.
-- **Needs fixes:** Helm posts the summary with blocking findings and leaves
-  `ready-for-human-review` off.
+  `ready-for-human-review`, as defined in Helm's `docs/review-labels.md`.
+- **Needs fixes:** Helm posts the summary with blocking findings, and
+  `ready-for-human-review` stays off.
 - **Unavailable**, when a reviewer times out, fails or has no evidence for the
   head: Helm says so in the summary and never reports clean.
 - Helm never merges, approves or requests changes as a GitHub review.
@@ -178,14 +207,16 @@ Each criterion is covered by an automated test unless marked *manual*.
    stated visible effect:
    - repo not in the registry: ignored, logged, no comment;
    - fork head: comment, no pass;
-   - sender without write permission, or permission lookup failure: comment,
-     label removed, no pass (fails closed);
+   - `helm:review` sender without write permission (for example triage
+     only), or permission lookup failure: comment, label removed, no pass
+     (fails closed);
    - any head starting with `helm/` (including names other than
      `helm/spec/`, `helm/plan/` and `helm/impl/`): comment, no pass;
    - `release/*` head: comment, no pass;
    - closed PR: no pass.
-3. **Other labels ignored.** `labeled` events for other labels do not create
-   items or passes.
+3. **Other labels ignored.** `labeled` events for labels other than
+   `helm:review` do not create items or queue passes. `helm:review-fix` only
+   records or refuses a remediation grant (criterion 18).
 4. **API trigger.** `POST /api/reviews` with a valid PR URL and the operator
    token on a PR without `helm:review` adds the label, and the resulting
    `labeled` event leads to the same item and a single pass. On a PR that
@@ -229,12 +260,26 @@ Each criterion is covered by an automated test unless marked *manual*.
     clearly marked), with PR link, last reviewed SHA, outcome and usage.
 17. **Labels exist.** `scripts/ensure-review-labels.sh` creates `helm:review`
     and `helm:review-fix` in addition to `ready-for-human-review`.
-18. *Manual.* From a machine other than the Helm host: push a branch, open a
+18. **Remediation grant.** A `helm:review-fix` label added by a sender
+    without write permission (before or after `helm:review`), or with a
+    failed lookup, is removed with a comment and never enables remediation.
+    A pass on a PR with `helm:review-fix` but no valid grant dispatches no
+    remediation specialist.
+19. **Revalidation on new heads.** A `synchronize` pass re-checks the stored
+    grantees. If the `helm:review` grantee was revoked, or the lookup fails,
+    no pass runs, the grant is cleared, the label is removed and Helm
+    comments. If only the remediation grantee fails, the pass runs
+    findings-only.
+20. **Same-head re-request.** On a PR whose current head has a clean pass
+    and `ready-for-human-review`, an explicit request removes the label when
+    the pass is queued. The label is re-added only if the new pass is clean,
+    and stays off if it needs fixes or is unavailable.
+21. *Manual.* From a machine other than the Helm host: push a branch, open a
     PR in a registered repo, add `helm:review`, and observe the summary
     comment for the head SHA posted by the running instance. Push a fix and
     observe a re-review of the new head. Record both in the implementation
     PR.
-19. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
+22. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
     green.
 
 ## Rollout
