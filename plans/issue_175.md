@@ -138,7 +138,7 @@ The record:
 | `state` | `pending`, `success` or `failure`. |
 | `reason` | Failure reason code (below), or why the record is `pending`. |
 | `reviewedSha` | For `success` and `failure`: the head the pass reviewed. |
-| `pass` | Latest generation's pass: `queuedAt`, `startedAt`, `deadlineAt`, `jobId`, `lifecycle` (the record's `lifecycle` when the pass was queued), `ownPushes` (SHAs the pass pushed itself), `closed` (a result or abandonment was recorded). |
+| `pass` | Latest generation's pass: `queuedAt`, `startedAt`, `deadlineAt`, `jobId`, `lifecycle` (the record's `lifecycle` when the pass was queued), `ownPushes` (the pass's own pushes, each `{ before, sha, consumed }`), `closed` (a result or abandonment was recorded). |
 | `statusTarget` | The status the record calls for: `{ sha, state, reason }`, or `null` when no status may be written (`head_unverified`). Set by each record mutation, so retries and restarts read the same target. |
 | `mirror` | Last status and label writes: `{ sha, state, generation, lifecycle, ok, attempts, nextAttemptAt }` for the status and `{ applied, ok, attempts }` for the label. |
 | `superseded` | Late or stale results: `generation`, result, reviewed SHA, time. Last 20. |
@@ -216,8 +216,9 @@ through `dispatchStageHandler` options, like `onExternalReviewPending`:
   `ownPushes`. Any other SHA means someone else pushed: the call is refused
   and the pass is marked unbound.
 - `onBeforeOwnPush(sha)`: called by `pushReviewerPatches` and the
-  early-remediator push after the commit and before `git push`. The API adds
-  the SHA to `pass.ownPushes` and awaits the write, so the `synchronize`
+  early-remediator push after the commit and before `git push`, with the
+  branch tip it pushes onto (`before`) and the new commit (`sha`). The API
+  adds an unconsumed entry to `pass.ownPushes` and awaits the write, so the `synchronize`
   webhook for Helm's own push always finds it. It is refused for an unbound
   pass.
 
@@ -282,17 +283,44 @@ state. The single API process is the only writer, as for `JobStore`.
     if it is still the latest; otherwise it is superseded. When
     `sweepExpiredPendingExternalReviews` drops the intent, the generation
     closes with `reviewer_timeout`.
-- **`onSynchronize(pr, headSha, sender)`**:
-  - if `headSha` is in the open pass's `ownPushes`, only `headSha` moves;
-    the pass reviews it next (`onReviewHead`);
-  - otherwise `lifecycle` increments, `state` becomes `pending` with reason
-    `new_head`, and the open pass, if any, is left to finish and be
-    superseded.
+- **`onSynchronize(pr, before, after)`**. The parser's
+  `pull_request_synchronized` variant gains the payload's `before` SHA.
+  - **Own push.** The event matches an own push only if all of these hold:
+    the pass is bound; one of its `ownPushes` entries is unconsumed and has
+    the same `before` and `sha` as the event; and `before` equals the
+    record's `headSha`. The entry is then consumed, and only `headSha`
+    moves; the pass reviews it next (`onReviewHead`). A consumed entry
+    never matches again. A later push back to that SHA by anyone, or any
+    event whose `before` is not the head Helm pushed onto, is foreign.
+  - **Foreign push.** Every other event increments `lifecycle`, so the open
+    pass, if any, is unbound and its result will be superseded. The record
+    becomes `pending` with reason `new_head`.
 
   Either way Helm writes `pending` on the new head right away, even if that
   SHA already has `success` from another lifecycle or PR, and removes the
-  label (spec criteria 5 and 9). The existing scheduling logic then runs
-  unchanged and queues a pass where it does today.
+  label (spec criteria 5 and 9).
+
+  **No stranded lifecycle.** For a foreign push the approval decision is
+  made by matching against own pushes, not by the sender. For PRs with an
+  approval record, the `ORCHESTRATOR_SENDER_LOGINS` filter no longer
+  decides whether a review is scheduled. A foreign push then does one of
+  two things:
+  - **The item is in its review stage** (`code-review`, or the draft stage
+    with the early loop on): Helm calls `scheduleItemDispatch` with the
+    lifecycle `dedupeKey`. If a pass is still running, the dispatch goes to
+    the review-dispatch outbox through `persistReviewDispatchIntent`, which
+    calls `queuePass`. When the running review job ends, `runDispatchJob`
+    calls `replayPendingReviewDispatchForItem` for the item. Today, replay
+    runs only on item creation and stage webhooks, so this call is new. The
+    outbox dispatch then starts as soon as the item is free, and an
+    abandoned pass frees it at its deadline.
+  - **The item is not in its review stage:** the record stays `pending`
+    with reason `new_head`. That is not approval, and it is shown as
+    "awaiting review" on the dashboard. The next dispatch into the review
+    stage queues a pass for the current head.
+
+  In both cases the record never holds approval for a head no pass
+  reviewed.
 - **`reconcileMirrors(pr)`**, run on the mirror queue after every record
   mutation and by the retry sweep. It reads the wanted status from the
   persisted `statusTarget` and does not re-derive it from `state`. A `null`
@@ -486,12 +514,12 @@ is retrying (spec criterion 11).
 
 | Test file | What it covers | Criteria |
 | --- | --- | --- |
-| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). A push back to a SHA whose `mirror` entry already says `pending`, after another PR set `success` there, still sends a fresh `pending` write. `head_unverified` writes no status on completion, on sweep retries or after a simulated restart. Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
+| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). A push back to a SHA whose `mirror` entry already says `pending`, after another PR set `success` there, still sends a fresh `pending` write. `head_unverified` writes no status on completion, on sweep retries or after a simulated restart. An own-push entry is consumed by its first matching `synchronize`; a later push back to that SHA, or an event with another `before`, starts a new lifecycle and the running pass's clean result is superseded. Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
 | `review-approval-store.test.ts` (new) | Path validation, atomic writes, per-PR serialization, single assignment of a generation's result, `superseded` cap. | 7, 8, 10 |
-| `webhooks.test.ts` (extended) | `synchronize` from another sender: `pending` on the new head, label removed, existing dispatch logic unchanged. Own push (`ownPushes`): no lifecycle change. `labeled` from a foreign sender: removal and one comment (second occurrence updates it). From Helm's login with a `success` record: kept. Without one: removed, no comment. Other labels and PRs Helm does not handle are ignored. | 5, 6, 9 |
+| `webhooks.test.ts` (extended) | Foreign `synchronize` (any sender, including a login in `ORCHESTRATOR_SENDER_LOGINS`): `pending` on the new head, label removed, and a dispatch is scheduled, or held in the outbox while a pass runs and replayed when that job ends. With the item outside its review stage the record stays `pending`. Own push (matching `before` and `sha`): no lifecycle change. `labeled` from a foreign sender: removal and one comment (second occurrence updates it). From Helm's login with a `success` record: kept. Without one: removed, no comment. Other labels and PRs Helm does not handle are ignored. | 5, 6, 9 |
 | `webhook-parser.test.ts` (extended) | The `pull_request_labeled` variant; the existing variants are unchanged. | 6 |
 | `job-store.test.ts` (extended) | `dedupeKey` default equals today's behaviour; an abandoned job does not block a new one; a late update keeps the abandoned status and records `lateResult`. | 8, 9 |
-| `dispatch-scheduler.test.ts` (extended) | Review dispatches call `queuePass` and pass the lifecycle `dedupeKey`; `startPass` failure cancels the job and holds it in the outbox; replay after a successful write; deferred passes keep their generation; an expired intent closes it with `reviewer_timeout`; orphan sweep closes passes with `pass_interrupted`. | 3, 7, 8 |
+| `dispatch-scheduler.test.ts` (extended) | Review dispatches call `queuePass` and pass the lifecycle `dedupeKey`; `startPass` failure cancels the job and holds it in the outbox; replay after a successful write; deferred passes keep their generation; an expired intent closes it with `reviewer_timeout`; orphan sweep closes passes with `pass_interrupted`; a review job's end replays the item's outbox dispatch. | 3, 7, 8 |
 | `code-review-loop.test.ts` (extended) | `approval` verdict and `reviewedSha` for each exit: clean, external not configured, fan-out error, each escalation reason, external unavailable, stale external evidence, failed head lookup, deferred. `onReviewHead` and `onBeforeOwnPush` are called in order. Existing assertions unchanged. | 2, 3 |
 | `code-workspace.test.ts`, early-remediator tests (extended) | `onBeforeOwnPush` runs after the commit and before `git push`; absent callback changes nothing. | 4, 5 |
 | Prompt tests of the listed specialists (extended) | Each prompt contains the shared approval-marker rule, including the readiness-report condition. | 12 |
@@ -522,7 +550,8 @@ The steps and links are recorded in the last code PR. Criterion 14 (gate):
    - Approval store and service, `github-review.ts`.
    - Scheduler and job-store integration: `queuePass` and `startPass`
      calls, `dedupeKey`, deadline, abandonment, fencing, orphan handling.
-   - The parser variant and the `synchronize` and `labeled` route changes.
+   - The parser variants (`before` on synchronize, `pull_request_labeled`),
+     the `synchronize` and `labeled` route changes, and the replay at job end.
    - The retry sweep, `review.loop.pass_timeout_sec` in the config schema,
      and the read endpoints.
 3. **PR C: dashboard and docs.**
