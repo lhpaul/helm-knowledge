@@ -140,7 +140,7 @@ The record:
 | `reviewedSha` | For `success` and `failure`: the head the pass reviewed. |
 | `pass` | Latest generation's pass: `queuedAt`, `startedAt`, `deadlineAt`, `jobId`, `lifecycle` (the record's `lifecycle` when the pass was queued), `ownPushes` (the pass's own pushes, each `{ before, sha, consumed }`), `closed` (a result or abandonment was recorded). |
 | `statusTarget` | The status the record calls for: `{ sha, state, reason }`, or `null` when no status may be written (`head_unverified`). Set by each record mutation, so retries and restarts read the same target. |
-| `mirror` | Last status and label writes: `{ sha, state, generation, lifecycle, ok, attempts, nextAttemptAt }` for the status and `{ applied, ok, attempts }` for the label. |
+| `mirror` | Last status and label writes: `{ sha, state, generation, lifecycle, ok, attempts, nextAttemptAt }` for the status and `{ applied, ok, attempts }` for the label, plus `dirty` (a reconcile is owed; set in the same atomic write as every record mutation). |
 | `superseded` | Late or stale results: `generation`, result, reviewed SHA, time. Last 20. |
 | `foreignLabelComment` | Id of the one comment posted for foreign labels (D2). |
 
@@ -251,7 +251,12 @@ requested it. It works like this:
   queue, one at a time. After each record mutation the service enqueues
   `reconcileMirrors(pr)` there;
 - `reconcileMirrors` reads the **latest** record when it runs, not the one
-  that requested it, and writes the status and label that record implies.
+  that requested it, and writes the status and label that record implies;
+- every record mutation sets `mirror.dirty: true` in the same atomic file
+  write. `reconcileMirrors` clears it only after both mirrors match the
+  record it read, and only if no newer mutation happened since. A crash
+  between the record write and the reconcile therefore leaves the debt in
+  the file, never in memory alone.
 
 An invalidation that lands during an older `success` write therefore
 enqueues a reconcile that runs after that write finishes. The reconcile
@@ -362,8 +367,10 @@ state. The single API process is the only writer, as for `JobStore`.
 **Retry sweep.** An interval in the API process (60 s, started next to the
 existing startup work in `apps/api/src/index.ts`) does three things:
 
-- reconciles records whose last mirror write failed, with exponential
-  backoff capped at 15 minutes;
+- reconciles every record with `mirror.dirty` set, which covers failed
+  writes and reconciles a crash interrupted. Retries after failures back
+  off exponentially, capped at 15 minutes. At API startup a first sweep
+  scans all records before the interval starts;
 - replays outbox dispatches held back by a failed `pending` write, once the
   write succeeds;
 - abandons passes past their deadline.
@@ -552,7 +559,7 @@ it cannot know whether the pass is approved.
 
 | Test file | What it covers | Criteria |
 | --- | --- | --- |
-| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). A push back to a SHA whose `mirror` entry already says `pending`, after another PR set `success` there, still sends a fresh `pending` write. `head_unverified` writes no status on completion, on sweep retries or after a simulated restart. Own push with the webhook before and after the pass's next `onReviewHead` (delayed webhook): neither ordering changes the lifecycle, and the pass's clean result is applied. An own-push webhook delivered after the pass completed clean at that SHA consumes the entry, and the `success` status, the label and the record are unchanged, with no new dispatch. An own-push entry is consumed by its first matching `synchronize`; a later push back to that SHA, or an event with another `before`, starts a new lifecycle and the running pass's clean result is superseded. Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
+| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). A push back to a SHA whose `mirror` entry already says `pending`, after another PR set `success` there, still sends a fresh `pending` write. A crash simulated after a record mutation and before its reconcile (an older `success` and label on GitHub) is repaired by the startup sweep from `mirror.dirty`. `head_unverified` writes no status on completion, on sweep retries or after a simulated restart. Own push with the webhook before and after the pass's next `onReviewHead` (delayed webhook): neither ordering changes the lifecycle, and the pass's clean result is applied. An own-push webhook delivered after the pass completed clean at that SHA consumes the entry, and the `success` status, the label and the record are unchanged, with no new dispatch. An own-push entry is consumed by its first matching `synchronize`; a later push back to that SHA, or an event with another `before`, starts a new lifecycle and the running pass's clean result is superseded. Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
 | `review-approval-store.test.ts` (new) | Path validation, atomic writes, per-PR serialization, single assignment of a generation's result, `superseded` cap. | 7, 8, 10 |
 | `webhooks.test.ts` (extended) | Foreign `synchronize` (any sender, including a login in `ORCHESTRATOR_SENDER_LOGINS`): `pending` on the new head, label removed, and a dispatch is scheduled, or held in the outbox while a pass runs and replayed when that job ends. With the item outside its review stage the record stays `pending`. Own push (matching `before` and `sha`): no lifecycle change. `labeled` from a foreign sender: removal and one comment (second occurrence updates it). From Helm's login with a `success` record: kept. Without one: removed, no comment. Other labels and PRs Helm does not handle are ignored. | 5, 6, 9 |
 | `webhook-parser.test.ts` (extended) | The `pull_request_labeled` variant; the existing variants are unchanged. | 6 |
