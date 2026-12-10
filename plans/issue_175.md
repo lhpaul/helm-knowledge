@@ -300,13 +300,25 @@ state. The single API process is the only writer, as for `JobStore`.
     In both cases the pass must still be bound. A consumed entry never
     matches again, so a later push back to that SHA by anyone is foreign. So
     is any event that matches no unconsumed entry of the bound pass.
+
+    The pass's `ownPushes` stay in the record after the pass completes,
+    until the next `queuePass` replaces `pass`. A delayed own-push webhook
+    that arrives after completion still matches its entry and only consumes
+    it. A matched own push never writes `pending` or removes the label by
+    itself. It changes the record only when `headSha` moves (webhook
+    first), and then enqueues `reconcileMirrors`, which writes what the
+    record implies. If the pass already completed clean at that SHA, the
+    record is `success` with `reviewedSha === headSha`. The reconcile then
+    keeps the `success` status and the label, and no pass is scheduled.
   - **Foreign push.** Every other event increments `lifecycle`, so the open
     pass, if any, is unbound and its result will be superseded. The record
     becomes `pending` with reason `new_head`.
 
-  Either way Helm writes `pending` on the new head right away, even if that
-  SHA already has `success` from another lifecycle or PR, and removes the
-  label (spec criteria 5 and 9).
+  For a **foreign push**, Helm writes `pending` on the new head right away,
+  even if that SHA already has `success` from another lifecycle or PR. The
+  record's `statusTarget` becomes `pending` on that SHA for the new
+  lifecycle, and Helm removes the label (spec criteria 5 and 9). A matched
+  own push is handled as above.
 
   **No stranded lifecycle.** For a foreign push the approval decision is
   made by matching against own pushes, not by the sender. For PRs with an
@@ -540,7 +552,7 @@ it cannot know whether the pass is approved.
 
 | Test file | What it covers | Criteria |
 | --- | --- | --- |
-| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). A push back to a SHA whose `mirror` entry already says `pending`, after another PR set `success` there, still sends a fresh `pending` write. `head_unverified` writes no status on completion, on sweep retries or after a simulated restart. Own push with the webhook before and after the pass's next `onReviewHead` (delayed webhook): neither ordering changes the lifecycle, and the pass's clean result is applied. An own-push entry is consumed by its first matching `synchronize`; a later push back to that SHA, or an event with another `before`, starts a new lifecycle and the running pass's clean result is superseded. Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
+| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). A push back to a SHA whose `mirror` entry already says `pending`, after another PR set `success` there, still sends a fresh `pending` write. `head_unverified` writes no status on completion, on sweep retries or after a simulated restart. Own push with the webhook before and after the pass's next `onReviewHead` (delayed webhook): neither ordering changes the lifecycle, and the pass's clean result is applied. An own-push webhook delivered after the pass completed clean at that SHA consumes the entry, and the `success` status, the label and the record are unchanged, with no new dispatch. An own-push entry is consumed by its first matching `synchronize`; a later push back to that SHA, or an event with another `before`, starts a new lifecycle and the running pass's clean result is superseded. Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
 | `review-approval-store.test.ts` (new) | Path validation, atomic writes, per-PR serialization, single assignment of a generation's result, `superseded` cap. | 7, 8, 10 |
 | `webhooks.test.ts` (extended) | Foreign `synchronize` (any sender, including a login in `ORCHESTRATOR_SENDER_LOGINS`): `pending` on the new head, label removed, and a dispatch is scheduled, or held in the outbox while a pass runs and replayed when that job ends. With the item outside its review stage the record stays `pending`. Own push (matching `before` and `sha`): no lifecycle change. `labeled` from a foreign sender: removal and one comment (second occurrence updates it). From Helm's login with a `success` record: kept. Without one: removed, no comment. Other labels and PRs Helm does not handle are ignored. | 5, 6, 9 |
 | `webhook-parser.test.ts` (extended) | The `pull_request_labeled` variant; the existing variants are unchanged. | 6 |
