@@ -37,7 +37,10 @@ leaves the marker absent or failed, with a visible reason.
   which invalidates any earlier approval at once, even if no GitHub write
   succeeds. Only the latest generation may write a result to the record, the
   status or the label. A result from an older generation is recorded as
-  superseded and writes nothing. At most one pass per PR runs at a time.
+  superseded and writes nothing. Helm starts at most one pass per PR at a
+  time, but a pass it has abandoned (it exceeded its timeout, or Helm
+  restarted while it ran) counts as finished for scheduling. Its process may
+  still complete later, and that late result is fenced by its generation.
 - **Lifecycle binding.** Approval holds only for the PR's current head and the
   latest generation. A `synchronize` event (including a push back to an
   earlier SHA) starts a new lifecycle: the record becomes `pending` for the
@@ -131,10 +134,10 @@ Each criterion is covered by an automated test unless marked *manual*.
    not start and the record is already `pending`. With a previous `success`
    on the same SHA, the record reports `pending`, not approval. A failed
    result write leaves the record correct, and Helm retries the mirror.
-8. **Out-of-order completion.** Two generations on the same SHA, where the
-   newer fails and the older completes clean afterwards: the record, status
-   and label show the newer failure. The older result is recorded as
-   superseded and writes nothing.
+8. **Out-of-order completion.** A pass is abandoned after its timeout, and a
+   newer generation runs on the same SHA and fails. The abandoned pass then
+   completes clean. The record, status and label show the newer failure, and
+   the late result is recorded as superseded and writes nothing.
 9. **Reused SHA.** A push back to an SHA that already has `helm/review`
    `success` (same PR or another PR) sets `pending` on it and leaves the
    record `pending` until a pass for this lifecycle completes. The earlier
