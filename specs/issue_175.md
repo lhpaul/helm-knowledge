@@ -2,7 +2,7 @@
 
 > **Status: ready.** Owner decisions D1–D3 taken 2026-12-10 (all as
 > recommended). Risk: **medium** (changes the merge signal that humans
-> and Helm Dev rely on; can be made a required check).
+> and Helm Dev rely on).
 
 ## Context
 
@@ -59,14 +59,15 @@ leaves the marker absent or failed, with a visible reason.
   status left over from an earlier lifecycle or another PR is overwritten.
 - A pass does not start until its `pending` write succeeds. If the write keeps
   failing, the pass stays queued, the record stays `pending`, and Helm
-  retries. A stale `success` is therefore never left on a head that has a pass
-  queued or running for this PR. The record, which Helm Dev reads, is already
-  `pending`.
+  retries. While that write fails, a stale `success` can remain visible on
+  GitHub. The record, which is the gate, is already `pending`.
 - A result from a superseded generation, or for a head that is no longer
   current, writes no status and changes nothing on the PR.
-- Commit statuses are shared by every PR pointing at the same SHA, so a
-  required `helm/review` check reflects the last lifecycle that wrote it.
-  Helm Dev and summaries use the approval record, not the status.
+- **The status is a signal, not a gate.** Commit statuses are per SHA. They
+  are shared by every PR pointing at that SHA, and a failed write leaves the
+  previous value in place, so `helm/review` cannot prove approval of a
+  specific PR. The approval gate is the record. Helm Dev, summaries and the
+  dashboard read the record, never the status.
 
 ### Label `ready-for-human-review`
 
@@ -99,7 +100,10 @@ leaves the marker absent or failed, with a visible reason.
 
 - **D1 — Required check.** Document how to make `helm/review` a required
   status check in branch protection. This item changes no repo's protection;
-  that is an operator action.
+  that is an operator action. *Amended after review:* the docs present it as
+  a convenience signal with its limits (a SHA shared across PRs, a stale
+  value after a failed write), not as the approval gate. The gate is the
+  approval record.
 - **D2 — Foreign labels.** Helm removes a `ready-for-human-review` label added
   by any other identity and comments once.
 - **D3 — Artifact PRs.** Spec and plan PRs get the same status and label
@@ -136,17 +140,18 @@ Each criterion is covered by an automated test unless marked *manual*.
    record `pending` until a pass for this lifecycle completes. The earlier
    status is never treated as approval.
 10. **Queued invalidation.** Queuing a pass at a head whose record is
-     `success` sets the record to `pending` before any GitHub call.
+    `success` sets the record to `pending` before any GitHub call.
 11. **Dashboard.** The item view shows the latest `helm/review` state and
     reviewed SHA.
 12. **Docs.** `docs/review-labels.md` documents the status and label rules,
-    and how to make `helm/review` a required check. `AGENT.md` documents the
+    and how to make `helm/review` a required check, stating that it is a
+    signal and not the approval gate (D1). `AGENT.md` documents the
     agent rules and the updated Helm Dev merge condition.
 13. *Manual.* On a real PR: the status goes pending → success, the label
-     appears, a push removes the label and leaves the new head without status,
-     and a hand-added label is removed. Recorded in the implementation PR.
+    appears, a push removes the label and sets `pending` on the new head, and
+    a hand-added label is removed. Recorded in the implementation PR.
 14. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
-     green.
+    green.
 
 ## Out of Scope
 
