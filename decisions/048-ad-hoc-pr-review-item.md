@@ -68,10 +68,13 @@ Reviewing such a PR in Helm means accepting things Helm has not had so far:
   replaced by "the PR has an active review item". Write access, the
   MEDIUM-and-below ceiling for accepts, marker formats and matching are
   unchanged. The rule for `helm/impl/*` PRs is unchanged.
-- **State rule.** Webhook events only trigger work. Before queueing or
-  starting a pass, or adding or removing `ready-for-human-review`, Helm reads
-  the current PR state from GitHub and the review item's state. It acts only
-  if that state still allows the action, and does nothing if the read fails.
+- **State rule.** Webhook events only trigger work. Before acting, Helm reads
+  the current PR state from GitHub and the review item's state. Granting
+  actions (queueing or starting a pass, adding `ready-for-human-review`)
+  happen only if that state allows them, and never if the read fails.
+  Cleanup actions (removing the ready label, dropping queued passes, clearing
+  an invalid grant) are reconciled to the current state, whatever event
+  triggered the read, so a stale event cannot undo a newer valid request.
 - Reviewers judge the PR title, body and diff against the code repo's
   `REVIEW.md` and the product knowledge. Spec- and plan-dependent checks are
   reported as not applicable, never as passed.

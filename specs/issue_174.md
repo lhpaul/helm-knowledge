@@ -42,16 +42,25 @@ therefore uses events only as triggers and never as state. Before each action
 below, Helm reads the current state fresh from the GitHub API (PR open or
 closed, current head SHA, whether `helm:review` is present) and from the
 review item (active or ended, grant valid, queued passes, latest decision).
-The actions are: queueing a pass, starting a pass, and adding or removing
-`ready-for-human-review`. It acts only if that state still allows the action.
-Concretely:
+Actions fall into two kinds, treated differently:
 
-- A request (label event, API call or decision) queues a pass at the PR's
-  current head at handling time, never at the SHA in the event payload.
-- An event that finds the item ended, the label absent, or the PR closed does
-  nothing beyond logging.
-- If the GitHub read fails, Helm does not act (fails closed). A failed read
-  never adds `ready-for-human-review`.
+- **Granting actions** are queueing a pass, starting a pass and adding
+  `ready-for-human-review`. Helm takes one only if the current state allows
+  it: PR open, `helm:review` present, item active, and a valid grant bound
+  to the latest application. A request (label event, API call or decision)
+  queues a pass at the PR's current head at handling time, never at the SHA
+  in the event payload. An event that finds the item ended, the label absent
+  or the PR closed takes no granting action. If the read fails, Helm takes
+  none (fails closed).
+- **Cleanup actions** are removing `ready-for-human-review`, dropping queued
+  passes and clearing a grant that is no longer valid. Helm takes them
+  whenever the current state calls for them, whatever triggered the read,
+  including for ended items. Cleanup is reconciled to the current state, not
+  to the event: Helm drops a queued pass because `helm:review` is absent now
+  or the grant is invalid now, not because a removal event arrived. A
+  delayed event for an older application therefore cannot undo a newer,
+  valid request. If the read fails, Helm still removes
+  `ready-for-human-review` when it can, because removing it is always safe.
 
 ### Trigger
 
@@ -126,7 +135,20 @@ label never authorizes anything by itself.
   event from an authorized sender therefore cannot authorize a later
   application, and the later application needs its own grant. How
   applications are identified and read from GitHub (for example the PR's
-  issue events) is a plan decision; if that read fails, Helm does not act.
+  issue events) is a plan decision; if that read fails, Helm takes no
+  granting action.
+- **Plan requirements for binding.** The plan must define the binding
+  mechanism and show it handles at least these orderings, each with a test:
+  - **API race.** Between the API adding the label and recording its grant,
+    a triage-only user removes and re-adds it. The API's grant must bind only
+    to the application it created, or that it observed when the label was
+    already present, and must fail closed if the latest application has
+    changed. It must never bind to an application it did not create or
+    observe.
+  - **Delayed removal.** An `unlabeled` event for an older application
+    arrives after a newer authorized application. It must not clear the
+    newer grant or drop its work. Cleanup follows the current state, per the
+    state rule.
 - **Refusal.** A `labeled` event whose sender lacks permission, or whose
   permission lookup fails, grants nothing. Helm comments once and removes the
   label.
@@ -323,12 +345,20 @@ Each criterion is covered by an automated test unless marked *manual*.
     triage user's own event is refused as in criterion 2, and no ready label
     is added. An API grant followed by a remove and re-add by a triage-only
     user is likewise invalid.
-19. **Out-of-order delivery.** If a push is processed before a delayed
+19. **Binding orderings.** The two orderings in "Plan requirements for
+    binding" (API race, delayed removal) each have a test that shows the
+    stated outcome: no grant bound to an application the API did not create
+    or observe, and no cancellation of a newer authorized application by an
+    older removal.
+20. **Cleanup on ended items.** A `synchronize` event on a PR whose review
+    item has ended, or whose label is absent, removes
+    `ready-for-human-review` and queues nothing.
+21. **Out-of-order delivery.** If a push is processed before a delayed
     `labeled` event, the request reviews the PR's current head, not the
     head in the delayed payload. A delayed event that arrives after the label
     was removed or the PR was closed queues nothing. If the GitHub state read
     fails, nothing is queued and no label is added.
-20. **Human decisions.** On a review-item PR, a `helm:accept-finding` comment
+22. **Human decisions.** On a review-item PR, a `helm:accept-finding` comment
     from a user with write access, for a MEDIUM-or-below finding, is stored
     on the review item and queues one pass that honours it. If the accept is
     recorded while a pass for the same head is running, the follow-up pass
@@ -337,16 +367,16 @@ Each criterion is covered by an automated test unless marked *manual*.
     access, or on a PR without an active review item, is ignored. A HIGH or
     CRITICAL accept is ignored, as in ADR-043. The rules for `helm/impl/*`
     PRs are unchanged.
-21. **Dashboard.** Review items are listed separately from tracked items (or
+23. **Dashboard.** Review items are listed separately from tracked items (or
     clearly marked), with PR link, last reviewed SHA, outcome and usage.
-22. **Label exists.** `scripts/ensure-review-labels.sh` creates `helm:review`
+24. **Label exists.** `scripts/ensure-review-labels.sh` creates `helm:review`
     in addition to `ready-for-human-review`.
-23. *Manual.* From a machine other than the Helm host: push a branch, open a
+25. *Manual.* From a machine other than the Helm host: push a branch, open a
     PR in a registered repo, add `helm:review`, and observe the summary
     comment for the head SHA posted by the running instance. Push a fix and
     observe a re-review of the new head. Record both in the implementation
     PR.
-24. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
+26. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
     green.
 
 ## Rollout
