@@ -173,8 +173,10 @@ product decisions ([ADR-037](../decisions/037-review-adjudicator.md)):
 
 - **Label lifecycle.** Helm removes `ready-for-human-review` when a pass is
   queued for the PR, whether from a new head, an explicit request or a
-  decision. It adds the label only when a pass completes clean for the head
-  that is current at completion.
+  decision. A pass that completes clean adds the label only if, at
+  completion, its head is still the PR's current head, no follow-up pass is
+  queued, and no decision or accepted finding was recorded after it started.
+  Otherwise it posts its result and leaves the label to the newer pass.
 - **Clean**, meaning no blocking findings at the current head: Helm adds
   `ready-for-human-review`, as defined in Helm's `docs/review-labels.md`.
 - **Needs fixes:** Helm posts the summary with blocking findings, and
@@ -255,17 +257,22 @@ Each criterion is covered by an automated test unless marked *manual*.
 12. **Revalidation.** Before a pass starts, Helm re-checks the stored
     grantee. If the permission was revoked or the lookup fails, no pass runs,
     the grant is cleared, the label is removed and Helm comments.
-13. **Same-head re-request.** On a PR whose current head has a clean pass
+13. **Stale clean result.** A decision recorded during a running pass queues
+    a follow-up and removes `ready-for-human-review`. If the running pass then
+    completes clean at the same head, it does not add the label. Only the
+    follow-up's outcome decides it: added if clean, off if it needs fixes or
+    is unavailable.
+14. **Same-head re-request.** On a PR whose current head has a clean pass
     and `ready-for-human-review`, an explicit request removes the label when
     the pass is queued. The label is re-added only if the new pass is clean,
     and stays off if it needs fixes or is unavailable.
-14. **Unavailable reviewer.** A reviewer timeout or missing head evidence
+15. **Unavailable reviewer.** A reviewer timeout or missing head evidence
     yields an "unavailable" summary and never adds `ready-for-human-review`.
-15. **Cancel.** Removing `helm:review` clears the grant and drops queued
+16. **Cancel.** Removing `helm:review` clears the grant and drops queued
     passes. A running pass completes and posts its result.
-16. **End.** A `closed` event (merged or not) ends the item and drops queued
+17. **End.** A `closed` event (merged or not) ends the item and drops queued
     passes. No `merged`/`released` transition or release logic runs for it.
-17. **Human decisions.** On a review-item PR, a `helm:accept-finding` comment
+18. **Human decisions.** On a review-item PR, a `helm:accept-finding` comment
     from a user with write access, for a MEDIUM-or-below finding, is stored
     on the review item and queues one pass that honours it. If the accept is
     recorded while a pass for the same head is running, the follow-up pass
@@ -274,16 +281,16 @@ Each criterion is covered by an automated test unless marked *manual*.
     access, or on a PR without an active review item, is ignored. A HIGH or
     CRITICAL accept is ignored, as in ADR-043. The rules for `helm/impl/*`
     PRs are unchanged.
-18. **Dashboard.** Review items are listed separately from tracked items (or
+19. **Dashboard.** Review items are listed separately from tracked items (or
     clearly marked), with PR link, last reviewed SHA, outcome and usage.
-19. **Label exists.** `scripts/ensure-review-labels.sh` creates `helm:review`
+20. **Label exists.** `scripts/ensure-review-labels.sh` creates `helm:review`
     in addition to `ready-for-human-review`.
-20. *Manual.* From a machine other than the Helm host: push a branch, open a
+21. *Manual.* From a machine other than the Helm host: push a branch, open a
     PR in a registered repo, add `helm:review`, and observe the summary
     comment for the head SHA posted by the running instance. Push a fix and
     observe a re-review of the new head. Record both in the implementation
     PR.
-21. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
+22. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
     green.
 
 ## Rollout
