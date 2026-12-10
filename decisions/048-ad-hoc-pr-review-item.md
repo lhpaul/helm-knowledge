@@ -1,12 +1,13 @@
 # ADR-048: Review items for PRs made outside the Helm workflow
 
 **Date:** 2026-12-10
-**Status:** Accepted (2026-12-10, decided by the owner: option A with the
-recommended defaults D1–D4)
+**Status:** Accepted (2026-12-10, decided by the owner: option A,
+findings-only; automatic fixes cut from this decision the same day)
 **Related:** lhpaul/helm#174 (this decision), `specs/issue_174.md`, ADR-033
-(tracker writeback), ADR-036 (PR review loop and external adapter), ADR-042
-(cumulative review-loop budget), ADR-043 (sticky fidelity and accepted
-findings), ADR-045 (API operator auth), ADR-046 (usage record storage)
+(tracker writeback), ADR-036 (PR review loop and external adapter), ADR-037
+(review adjudicator), ADR-042 (cumulative review-loop budget), ADR-043
+(sticky fidelity and accepted findings), ADR-045 (API operator auth), ADR-046
+(usage record storage)
 
 ---
 
@@ -22,71 +23,80 @@ spec or plan. Their PRs get no Helm review unless an agent runs ADF's local
 reviewer by hand. That requires reviewer CLIs and logins on whichever machine
 opened the PR.
 
-Reviewing such a PR in Helm means accepting three things Helm has not had so
-far:
+Reviewing such a PR in Helm means accepting things Helm has not had so far:
 
 - an item with no tracker issue;
 - an item with no spec or plan to review against;
-- agents running, and possibly pushing, on a branch Helm did not create,
-  started by a GitHub event rather than by Helm's own workflow.
+- agents running on a branch Helm did not create, started by a GitHub event
+  rather than by Helm's own workflow.
 
 ## Decision
 
-**Option A: a "review item" kind, started by a PR label.**
+**Option A: a findings-only "review item" kind, started by a PR label.**
 
 - A review item is keyed by repo and PR number, stored in the product's item
   store and marked as distinct from tracked items. It has no tracker issue,
   and Helm never writes to the tracker for it (ADR-033 does not apply). It
-  keeps the review-loop ledger (ADR-042), resolved decisions, accepted
-  findings (ADR-043) and usage records (ADR-046).
+  stores its grant, resolved decisions, accepted findings (ADR-043) and usage
+  records (ADR-046).
+- **Findings-only.** Helm reviews, adjudicates and comments. It never
+  dispatches remediation and never pushes to the PR branch. The author fixes
+  and pushes, and each new head gets one pass. Without remediation, the
+  ADR-042 ledger does not apply. Cost is bounded at one pass per explicit
+  request or new head, with one pass running per item at a time.
 - It is started by the `helm:review` label on the PR, delivered through the
   existing signed GitHub webhook. `POST /api/reviews` behind the operator
-  token (ADR-045) is a secondary trigger that applies the same label.
+  token (ADR-045) is a secondary trigger. It records an operator grant before
+  adding the label, and ignores the label event that echoes its own action.
 - **Trust rule.** Agents run only when all of these hold: the base repo is a
   registered product's `code_repos` entry, the head lives in the same repo
   (no forks), and a stored grant exists from someone with write, maintain or
-  admin permission. A label alone never grants anything, because GitHub's
-  triage role can add labels without write permission. `helm:review` and
-  `helm:review-fix` each need their own grant: the sender's permission,
-  checked through the GitHub API when the `labeled` event is handled, or the
-  operator through the API. Grants are re-checked before every pass,
-  including passes queued by new pushes. A revoked permission or a failed
-  lookup stops the pass (fails closed). `helm/*` and `release/*` heads are
-  refused.
+  admin permission. The label alone never grants anything, because GitHub's
+  triage role can add labels without write permission. The grant is the
+  sender's permission, checked through the GitHub API when the `labeled`
+  event is handled, or the operator through the API. It is re-checked before
+  every pass, including passes queued by new pushes. A revoked permission or
+  a failed lookup stops the pass (fails closed). `helm/*` and `release/*`
+  heads are refused.
+- **Scoped authority change.** The authority rule for `helm:accept-finding`
+  (ADR-043 §4), which ADR-043 shares with product-decision answers (ADR-037),
+  requires write access on the code repo, an open impl PR and a `helm/impl/*`
+  head. For PRs that have an active review item, the head condition is
+  replaced by "the PR has an active review item". Write access, the
+  MEDIUM-and-below ceiling for accepts, marker formats and matching are
+  unchanged. The rule for `helm/impl/*` PRs is unchanged.
 - Reviewers judge the PR title, body and diff against the code repo's
   `REVIEW.md` and the product knowledge. Spec- and plan-dependent checks are
   reported as not applicable, never as passed.
 - The item ends when the PR is closed or merged. It never enters
   `merged`/`released`.
 
-Owner defaults:
+Owner decisions:
 
-- **D1:** the labels are `helm:review` (request) and `helm:review-fix` (allow
-  remediation).
-- **D2:** findings-only by default. Remediation runs only while
-  `helm:review-fix` is present.
-- **D3:** the ADR-042 ledger applies unchanged and counts completed
-  remediation passes only. Removing and re-adding `helm:review` or
-  `helm:review-fix` does not reset it. Only the operator reset in ADR-042 §7
-  does. After exhaustion, passes run findings-only. Findings-only passes do
-  not use the ledger, and their cost is bounded at one pass per explicit
-  request or new head.
+- **D1:** the trigger label is `helm:review`.
+- **D2:** no automatic fixes in this decision. Opt-in remediation through a
+  second label was first accepted, then cut after review. Pushing to a branch
+  Helm did not create needs authorization bound to the current label, a
+  re-check right before each push, and a check that the PR is still open.
+  That design is a follow-up and would amend this ADR.
+- **D3:** superseded by D2. The ADR-042 budget only counts remediation, so it
+  does not apply.
 - **D4:** this ADR is accepted before the plan.
 
 ## Options
 
 ### A. Review item kind with a label trigger (chosen)
 
-- Pros: reuses the whole existing loop (fan-out, external reviewer,
-  adjudicator, remediation, stop rules, ledger, summary and escalation
-  comments). Works from any machine that can label a PR, with no client
+- Pros: reuses the existing reviewers, external reviewer, adjudicator and
+  summary comments. Works from any machine that can label a PR, with no client
   install and no operator token on that machine. No new public route.
 - Cons: a second item kind that code paths must tell apart (tracker
   writeback, stage transitions, release logic, dashboard). It also widens
   who can start agent runs on the host: anyone with write permission on a
-  registered repo, not only the operator.
-- Mitigation: the trust rule above fails closed. Findings-only is the
-  default, so a label alone never makes Helm push.
+  registered repo, not only the operator. Findings-only output gives up the
+  loop's automatic convergence: the author has to fix and push.
+- Mitigation: the trust rule above fails closed, and Helm never pushes, so a
+  wrongly granted review costs only usage and a comment.
 
 ### B. Create a tracker item for every ad-hoc PR and run the normal pipeline
 
@@ -102,7 +112,7 @@ Owner defaults:
   direction.
 - Cons: needs reviewer CLIs, logins and configuration on every development
   machine, which is the friction this decision removes. It also does not share
-  Helm's adjudicator, ledger or stop rules.
+  Helm's adjudicator or product knowledge.
 
 ### D. Operator API endpoint only
 
@@ -115,14 +125,14 @@ Owner defaults:
 - Positive: out-of-workflow PRs get the same review quality and evidence
   rules as tracked work, from any machine.
 - Negative: more item-kind branching in the API and dashboard. More agent
-  runs, and so more usage, on the host. With `helm:review-fix`, Helm pushes
-  to a branch the owner may still be editing elsewhere, so the owner must
-  pull before continuing.
+  runs, and so more usage, on the host. One more place where the
+  accept-finding authority rule applies.
 - Neutral: CI is not driven by Helm for review items. GitHub's own checks
   remain the source.
 
 ## Revisit when
 
+- Automatic fixes on review items are designed (the D2 follow-up).
 - Collaborators other than the owner get write access to registered repos and
   label-triggered runs need a narrower allowlist.
 - Fork PRs need review (requires an isolated runner).
