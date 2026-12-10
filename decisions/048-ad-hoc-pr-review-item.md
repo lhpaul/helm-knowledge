@@ -46,15 +46,18 @@ Reviewing such a PR in Helm means accepting things Helm has not had so far:
   request or new head, with one pass running per item at a time.
 - It is started by the `helm:review` label on the PR, delivered through the
   existing signed GitHub webhook. `POST /api/reviews` behind the operator
-  token (ADR-045) is a secondary trigger. It records an operator grant before
-  adding the label, and ignores the label event that echoes its own action.
+  token (ADR-045) is a secondary trigger. It adds the label first, then
+  records an operator grant and queues the pass, and ignores the label event
+  that echoes its own action.
 - **Trust rule.** Agents run only when all of these hold: the base repo is a
   registered product's `code_repos` entry, the head lives in the same repo
   (no forks), and a stored grant exists from someone with write, maintain or
   admin permission. The label alone never grants anything, because GitHub's
   triage role can add labels without write permission. The grant is the
   sender's permission, checked through the GitHub API when the `labeled`
-  event is handled, or the operator through the API. It is re-checked before
+  event is handled, or the operator through the API. A grant is bound to one
+  application of the label: if the label was removed and re-added since, the
+  old grant is invalid. It is re-checked before
   every pass, including passes queued by new pushes. A revoked permission or
   a failed lookup stops the pass (fails closed). `helm/*` and `release/*`
   heads are refused.

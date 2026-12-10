@@ -61,11 +61,18 @@ Concretely:
   no operator token are needed on the requesting machine.
 - A secondary trigger, `POST /api/reviews` with a PR URL behind the operator
   token ([ADR-045](../decisions/045-api-operator-auth.md)), does the same for
-  the dashboard and scripts. The API runs the eligibility checks itself,
-  records an operator grant on the review item and queues the pass directly.
-  Only then, if `helm:review` is absent, does it add the label with Helm's own
-  GitHub credentials, so both paths show the same state on the PR.
-- **API echo.** Before adding the label, the API records a pending marker
+  the dashboard and scripts. In this order, the API:
+  1. runs the eligibility checks itself;
+  2. if `helm:review` is absent, records the echo marker (see "API echo")
+     and adds the label with Helm's own GitHub credentials;
+  3. records an operator grant on the review item, bound to the label
+     application that is now the latest (see "Authorization");
+  4. queues the pass at the current head, under the state rule.
+
+  If adding the label fails, the API records no grant, queues nothing and
+  returns an error. The label is therefore present before any pass is
+  queued, so the state rule holds for both paths.
+- **API echo.** Before adding the label, the API records a marker
   (PR, label and time). The first `helm:review` `labeled` event for that PR
   whose sender is Helm's own GitHub login and that arrives within 10 minutes
   consumes the marker. Helm treats that event as its own echo: it is not
@@ -78,9 +85,9 @@ Concretely:
   head is already queued or running. A request at a head that already has a
   completed pass runs a fresh pass, because reviewers are not deterministic
   and the owner asked again.
-- Removing `helm:review` clears the grant, cancels a queued pass and stops
-  further passes. A pass that is already running finishes and posts its
-  result.
+- Removing `helm:review` clears the grant, removes `ready-for-human-review`,
+  cancels a queued pass and stops further passes. A pass that is already
+  running finishes and posts its result, but does not add the ready label.
 
 ### Eligibility (checked before any agent runs)
 
@@ -109,6 +116,17 @@ label never authorizes anything by itself.
   through the GitHub API when the event is handled. An API request grants as
   the operator. Helm stores the grant on the review item with the login and
   the time.
+- **Bound to one label application.** A grant is valid only for the
+  `helm:review` application it came from. A `labeled` event's grant is bound
+  to that event. An API grant is bound to the latest application at the time
+  of the call. Under the state rule, before queueing or starting a pass and
+  before adding the ready label, Helm confirms from GitHub that the latest
+  `helm:review` application on the PR is the bound one. If the label was
+  removed and re-added since, by anyone, the old grant is invalid. A delayed
+  event from an authorized sender therefore cannot authorize a later
+  application, and the later application needs its own grant. How
+  applications are identified and read from GitHub (for example the PR's
+  issue events) is a plan decision; if that read fails, Helm does not act.
 - **Refusal.** A `labeled` event whose sender lacks permission, or whose
   permission lookup fails, grants nothing. Helm comments once and removes the
   label.
@@ -246,9 +264,10 @@ Each criterion is covered by an automated test unless marked *manual*.
 3. **Other labels ignored.** `labeled` events for labels other than
    `helm:review` do not create items or queue passes.
 4. **API trigger.** `POST /api/reviews` with a valid PR URL and the operator
-   token records an operator grant and queues one pass at the current head
-   (or none if one is queued or running for that head). It adds `helm:review`
-   only if absent. The resulting `labeled` event from Helm's own login
+   token adds `helm:review` first if it is absent, then records an operator
+   grant and queues one pass at the current head (or none if one is queued
+   or running for that head). If adding the label fails, it records no grant,
+   queues nothing and returns an error. The resulting `labeled` event from Helm's own login
    consumes the pending marker. It is not permission-checked, and it records
    no second grant and no second pass. A `labeled` event from the same login
    without a matching marker (for example after the marker expired) is
@@ -268,8 +287,9 @@ Each criterion is covered by an automated test unless marked *manual*.
    summary and leaves `ready-for-human-review` off.
 9. **Clean.** A pass with zero blocking findings at the current head adds
    `ready-for-human-review`, and the summary names the reviewed SHA.
-10. **New head.** A `synchronize` event removes `ready-for-human-review` and
-    queues one pass for the new head. Two pushes in quick succession result in
+10. **New head.** A `synchronize` event on a PR with a review item (active
+    or not, with or without a grant) removes `ready-for-human-review`. With an
+    active item and valid grant, it queues one pass for the new head. Two pushes in quick succession result in
     one pass for the latest head. A result for an older head never adds the
     label.
 11. **One at a time.** Two passes never run concurrently for one review item.
@@ -289,19 +309,26 @@ Each criterion is covered by an automated test unless marked *manual*.
     and stays off if it needs fixes or is unavailable.
 15. **Unavailable reviewer.** A reviewer timeout or missing head evidence
     yields an "unavailable" summary and never adds `ready-for-human-review`.
-16. **Cancel.** Removing `helm:review` clears the grant and drops queued
-    passes. A running pass completes and posts its result but does not add
+16. **Cancel.** Removing `helm:review` clears the grant, removes
+    `ready-for-human-review` and drops queued passes. A later push leaves the
+    ready label off. A running pass completes and posts its result but does not add
     `ready-for-human-review`, even if it is clean.
 17. **End.** A `closed` event (merged or not) ends the item and drops queued
     passes. A running pass that completes after closure does not add
     `ready-for-human-review`. No `merged`/`released` transition or release
     logic runs for it.
-18. **Out-of-order delivery.** If a push is processed before a delayed
+18. **Grant binding.** An authorized user adds `helm:review`, then a
+    triage-only user removes and re-adds it, and the authorized `labeled`
+    event is delivered last. No pass is queued for the re-added label, the
+    triage user's own event is refused as in criterion 2, and no ready label
+    is added. An API grant followed by a remove and re-add by a triage-only
+    user is likewise invalid.
+19. **Out-of-order delivery.** If a push is processed before a delayed
     `labeled` event, the request reviews the PR's current head, not the
     head in the delayed payload. A delayed event that arrives after the label
     was removed or the PR was closed queues nothing. If the GitHub state read
     fails, nothing is queued and no label is added.
-19. **Human decisions.** On a review-item PR, a `helm:accept-finding` comment
+20. **Human decisions.** On a review-item PR, a `helm:accept-finding` comment
     from a user with write access, for a MEDIUM-or-below finding, is stored
     on the review item and queues one pass that honours it. If the accept is
     recorded while a pass for the same head is running, the follow-up pass
@@ -310,16 +337,16 @@ Each criterion is covered by an automated test unless marked *manual*.
     access, or on a PR without an active review item, is ignored. A HIGH or
     CRITICAL accept is ignored, as in ADR-043. The rules for `helm/impl/*`
     PRs are unchanged.
-20. **Dashboard.** Review items are listed separately from tracked items (or
+21. **Dashboard.** Review items are listed separately from tracked items (or
     clearly marked), with PR link, last reviewed SHA, outcome and usage.
-21. **Label exists.** `scripts/ensure-review-labels.sh` creates `helm:review`
+22. **Label exists.** `scripts/ensure-review-labels.sh` creates `helm:review`
     in addition to `ready-for-human-review`.
-22. *Manual.* From a machine other than the Helm host: push a branch, open a
+23. *Manual.* From a machine other than the Helm host: push a branch, open a
     PR in a registered repo, add `helm:review`, and observe the summary
     comment for the head SHA posted by the running instance. Push a fix and
     observe a re-review of the new head. Record both in the implementation
     PR.
-23. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
+24. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
     green.
 
 ## Rollout
