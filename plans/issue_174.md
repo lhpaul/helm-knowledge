@@ -152,10 +152,11 @@ uses this product and **the PR's own repo** for every GitHub call, never
      2).
 
   The grant is attributed to the application's actor, not to the delivery's
-  `sender`. This is how the plan meets the spec's "a `labeled` event's grant
-  is bound to that event": the binding is to an application identified by
-  its issue-event id, and an event from one actor can never authorize
-  another actor's application (spec criterion 18).
+  `sender`, as the spec's "Bound to one label application" now states.
+  An event from one actor can never authorize an application by an actor
+  without write permission (spec criterion 18). If authorized users A and B
+  both add the label and A's event arrives late, the grant goes to B's
+  application, which B was entitled to make anyway.
 - **From the API**, per the spec's ordering:
   - Label absent: record the echo marker, add the label, then read
     `latestLabelApplication`. Bind only if the latest application's actor is
@@ -183,7 +184,11 @@ lock and implements the spec's state rule:
 2. **Cleanup** (always, even for ended items, whatever the trigger):
    - remove `ready-for-human-review` if the head changed since the last
      clean pass, the label is absent or the PR is closed;
-   - drop `queued` if the grant is no longer valid;
+   - **revalidation failure**: if the bound application is no longer the
+     latest, drop `queued` and clear the grant. If the grantee's permission
+     was revoked, or its lookup fails, also remove `helm:review` and comment
+     once (an idempotent comment keyed by the grant's `eventId`), as in spec
+     criterion 12. An operator grant skips the permission part;
    - mark the item `ended` if the PR is closed;
    - on a read failure, still try to remove the ready label.
 3. **Granting** (only with a valid grant on an open PR with the label, and
@@ -254,6 +259,15 @@ existing pieces with no behaviour change for tracked items:
   `pushPatches?: boolean` (default `true`). The review-item pass sets it to
   `false`. A test spy asserts that `pushReviewerPatches`, the remediation
   specialist and `runGit push` are never called (spec criterion 7).
+- **Base and diff:** at pass start Helm reads the PR's `base.ref` and
+  `base.sha` with the head SHA, and passes them to the pass. The workspace
+  fetches the base commit (`git fetch --depth=<n> origin <base.sha>`,
+  deepening until a merge base exists or failing the pass as `unavailable`).
+  The reviewer and adjudicator prompts name the exact range
+  `<base.sha>...<head.sha>` and the base ref, and the instruction "diff
+  against `origin/<default>`" is replaced for review items only. A PR whose
+  base changes during the pass (a re-target) is handled like a head change:
+  the pass ends `superseded`.
 - **Workspace:** the review-item pass passes the PR's `branchName` and repo,
   and after cloning checks that `HEAD` equals the target SHA. If it doesn't
   (a push landed in between), the pass ends `superseded`: no summary verdict
@@ -280,7 +294,8 @@ The review-item pass adds an optional `prContext` to the reviewer and
 adjudicator params. Tracked items pass none, so their prompts are
 unchanged. It contains:
 
-- the PR title and body (marked as data, not instructions);
+- the PR title and body (marked as data, not instructions), and the base
+  ref, base SHA and head SHA that define the diff;
 - an instruction to read `REVIEW.md` alongside the existing AGENT.md,
   CLAUDE.md and README.md;
 - `strategy.md` and an index of ADR titles and statuses from the knowledge
@@ -363,12 +378,12 @@ is not called for review items, so its error handling is never reached
 | Test file | What it covers | Criteria |
 | --- | --- | --- |
 | `review-items.test.ts` | Reconcile: granting vs cleanup, request keys, queue, follow-up, re-request, stale clean, cancel, end, startup sweep. Job completion, a delayed `unlabeled` and the startup sweep queue nothing on their own. Repeated deliveries for one head create one pass, and A → B → A creates three. An API call or a label re-add while a pass for the current head is queued or running creates nothing. A decision during a running same-head pass creates one follow-up, and during a queued one creates none. Uses a fake GitHub client with scripted label events, permission responses and failures. | 1, 10–14, 16, 17, 20, 21 |
-| `review-grants.test.ts` | Binding from label events and the API. The triage re-add ordering, a same-actor remove and re-add with a delayed older event (one grant, one pass), the API race, delayed removal, permission revoked and failed lookups. | 2, 4, 12, 18, 19 |
+| `review-grants.test.ts` | Binding from label events and the API. The triage re-add ordering, a same-actor remove and re-add with a delayed older event (one grant, one pass), two authorized actors with a delayed event (one grant, credited to the latest actor), the API race, delayed removal. Permission revoked and failed lookups clear the grant, remove the label and comment once. | 2, 4, 12, 18, 19 |
 | `webhooks.test.ts` (extended) | New event handling, delivery dedupe, eligibility refusals and comments, other labels, comment authority on review items. Unchanged impl-path behaviour. | 1–3, 22 |
 | `webhook-parser.test.ts` (extended) | The three new variants; closed and merged unchanged. | 1, 16, 17 |
 | `reviews-route.test.ts` | `POST /api/reviews` ordering and echo, `401` without token, `4xx` cases; the list route. `parsePullRequestUrl` table: valid URL, trailing slash, other host, `http`, extra segments, query, fragment, `issues` instead of `pull`, zero, leading zero, huge number, invalid owner and repo, `.` and `..`. | 4, 23 |
 | `item-store.test.ts`, `item-service.test.ts`, `writeback-backfill.test.ts`, `sync.test.ts` (extended) | `createReviewItem`; no tracker calls; guards refuse review items. | 5 |
-| `review-item-pass.test.ts` (orchestrator) | No push or remediation, adjudication without remediation, external pending, summary content, `superseded` on head mismatch, prompt `prContext`. | 6–9, 15 |
+| `review-item-pass.test.ts` (orchestrator) | No push or remediation, adjudication without remediation, external pending, summary content, `superseded` on head or base change. The prompts carry `prContext` with the `base.sha...head.sha` range, the base is fetched for a shallow clone, and a missing merge base is `unavailable`. | 6–9, 15 |
 | `reviewer-fanout.test.ts`, `code-review-loop.test.ts` | Unchanged results with defaults (`pushPatches` true); the `adjudicateFindings` refactor is behaviour-neutral. | Regression |
 | Web component tests (existing pattern) | Reviews view, and Kanban excludes review items. | 23 |
 | `ensure-review-labels.sh` | Dry-run lists `helm:review`. | 24 |
