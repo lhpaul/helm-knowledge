@@ -42,11 +42,17 @@ result is posted on the PR. Helm never merges.
   no operator token are needed on the requesting machine.
 - A secondary trigger, `POST /api/reviews` with a PR URL behind the operator
   token ([ADR-045](../decisions/045-api-operator-auth.md)), does the same
-  thing for the dashboard and scripts. If `helm:review` is absent, the API
-  adds it and the resulting `labeled` event queues the pass, so both paths
-  converge on a single state. If the label is already present, no new
-  `labeled` event will arrive, so the API runs the eligibility checks itself
-  (the operator is the requester) and queues the pass directly.
+  thing for the dashboard and scripts. The API runs the eligibility checks
+  itself, records an operator grant for `helm:review` on the review item and
+  queues the pass directly. Only then, if the label is absent, does it add
+  the label (with Helm's own GitHub credentials), so both paths show the same
+  state on the PR. Before adding the label, it records a pending marker
+  (PR, label and time). The first `helm:review` `labeled` event for that PR
+  whose sender is Helm's own GitHub login, arriving within 10 minutes, consumes
+  the marker. Helm treats that event as its own echo: it is not
+  permission-checked, creates no second grant and queues no pass. Any other
+  `labeled` event is handled normally, including one from the same login
+  with no matching marker.
 - **Explicit requests.** Each explicit request queues one pass at the PR's
   current head, unless a pass for that head is already queued or running. An
   explicit request is a new `labeled` event (a re-delivery of the same
@@ -54,7 +60,8 @@ result is posted on the PR. Helm never merges.
   already has a completed pass runs a fresh pass, because reviewers are not
   deterministic and the owner asked again.
 - Removing `helm:review` cancels a queued pass and stops further passes. A
-  pass that is already running finishes and posts its result.
+  pass that is already running finishes its review and posts its result,
+  but pushes nothing (see "Remediation guard").
 
 ### Eligibility (checked before any agent runs)
 
@@ -143,10 +150,26 @@ never reported as passed.
   (`pull_request` `synchronize`) queues one pass for the latest head only. A
   pass for an outdated head that is still queued is dropped. A pass that is
   running finishes, and its result is marked as belonging to the old SHA.
+- **One pass at a time.** At most one pass runs per review item. Events that
+  arrive while a pass runs leave at most one follow-up pass queued, for the
+  latest head. When the running pass ends, that follow-up is dropped if the
+  running pass already reviewed that head.
+- **Helm's own pushes.** A remediation pass records every SHA it pushes on
+  the review item before pushing. A `synchronize` event whose head is a SHA
+  recorded by the running pass queues nothing, because that pass re-reviews
+  its own push as part of the loop. Ledger updates come only from the
+  running pass.
 - **Remediation (opt-in, see D2).** With `helm:review-fix` also on the PR and
   a valid remediation grant (see "Authorization"), the loop runs as it does for tracked items: remediation pushes fix commits to
   the PR branch, then a re-review runs, under the same stop rules and
   budgets.
+- **Remediation guard.** Immediately before dispatching each remediation
+  step, and again immediately before each push, the running pass re-checks
+  that `helm:review` and `helm:review-fix` are both still on the PR and that
+  both grants are still valid (fresh permission lookup, failing closed). If
+  either check fails, the pass pushes nothing, discards the unpushed
+  remediation output and finishes as findings-only, saying why in the
+  summary.
 - **Budget.** The ADR-042 ledger applies unchanged. `cyclesTotal` counts
   completed remediation passes only, and `max_cycles`,
   `max_cycles_cumulative`, the no-progress rule and the post-exhaustion
@@ -218,11 +241,14 @@ Each criterion is covered by an automated test unless marked *manual*.
    `helm:review` do not create items or queue passes. `helm:review-fix` only
    records or refuses a remediation grant (criterion 18).
 4. **API trigger.** `POST /api/reviews` with a valid PR URL and the operator
-   token on a PR without `helm:review` adds the label, and the resulting
-   `labeled` event leads to the same item and a single pass. On a PR that
-   already has the label, it runs the eligibility checks and queues one pass
-   at the current head directly (or none if one is queued or running for that
-   head). Without the token it gets `401` (ADR-045). An invalid or ineligible
+   token records an operator grant and queues one pass at the current head
+   (or none if one is queued or running for that head). It adds `helm:review`
+   only if absent. The resulting `labeled` event from Helm's own login
+   consumes the pending marker. It is not permission-checked, and it creates
+   no second grant and no second pass, even when Helm's login is checked
+   against a repository where it lacks write permission. A `labeled` event
+   from the same login without a matching marker (for example after the
+   marker expired) is handled as a normal request. Without the token it gets `401` (ADR-045). An invalid or ineligible
    URL gets `4xx` with a reason and creates nothing.
 5. **No tracker writes.** Creating, reviewing and ending a review item makes
    no call to the issue-tracker adapter.
@@ -274,12 +300,22 @@ Each criterion is covered by an automated test unless marked *manual*.
     and `ready-for-human-review`, an explicit request removes the label when
     the pass is queued. The label is re-added only if the new pass is clean,
     and stays off if it needs fixes or is unavailable.
-21. *Manual.* From a machine other than the Helm host: push a branch, open a
+21. **Remediation guard.** Removing either label, or revoking either
+    grantee's permission (or a failing lookup), while a remediation pass runs
+    results in no further push. The check runs before the next remediation
+    dispatch and before the push. The pass finishes findings-only and says
+    so in the summary.
+22. **Own pushes.** A `synchronize` event for a SHA the running pass pushed
+    queues no pass. A push by someone else during a running pass leaves
+    exactly one follow-up pass queued for the latest head. Two passes never
+    run concurrently for one review item, and the ledger is only written by
+    the running pass.
+23. *Manual.* From a machine other than the Helm host: push a branch, open a
     PR in a registered repo, add `helm:review`, and observe the summary
     comment for the head SHA posted by the running instance. Push a fix and
     observe a re-review of the new head. Record both in the implementation
     PR.
-22. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
+24. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
     green.
 
 ## Rollout
