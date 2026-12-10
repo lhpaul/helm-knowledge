@@ -293,9 +293,11 @@ state. The single API process is the only writer, as for `JobStore`.
   - a superseded or stale result goes to `superseded`;
   - `clean` gives `state: success` with `reviewedSha`. Then status
     `success` on that SHA, then the label;
-  - every other verdict except `deferred` gives `state: failure` with the
+  - every other verdict except `deferred` and `held` gives `state: failure` with the
     reason. Then status `failure` with the reason text, then the label is
     removed;
+  - `held` leaves the record `pending` and the pass open, and replays it
+    from the outbox (see `onReviewHead`);
   - `deferred` leaves the record `pending` and the pass open. The outbox
     intent carries the generation. A resume continues the same generation
     if it is still the latest; otherwise it is superseded. When
