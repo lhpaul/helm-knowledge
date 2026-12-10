@@ -133,13 +133,29 @@ uses this product and **the PR's own repo** for every GitHub call, never
 
 ### Grants and binding
 
-- **From a label event:** on a `labeled` event for `helm:review`, Helm reads
-  `latestLabelApplication`. It records a grant only if the latest
-  application's actor equals the event `sender`, no `unlabeled` follows it,
-  and `getPermission` returns write, maintain or admin. The grant stores
-  `{ source: 'label', login, eventId, grantedAt }`. If the latest application
-  belongs to someone else (a later re-add), this event grants nothing; that
-  application gets its own event.
+- **From a label event.** The `labeled` webhook payload does not carry the
+  issue-event id, so Helm cannot tell reliably which application produced a
+  given delivery. The plan does not try to. A `labeled` event for
+  `helm:review` only triggers an evaluation of the **latest application** on
+  the PR:
+  1. Read `latestLabelApplication`. If an `unlabeled` event follows it, there
+     is no current application and nothing is granted.
+  2. If a grant is already bound to that application's `eventId`, do
+     nothing more: no new grant and no new request. This makes a delayed
+     older event and the newer event that both map to one application
+     produce a single pass. That includes the case where the same authorized
+     user removes and re-adds the label.
+  3. Otherwise check the latest application's **actor** with `getPermission`
+     (write, maintain or admin). Grant only then, bound to that `eventId`:
+     `{ source: 'label', login: actor, eventId, grantedAt }`. A triage-only
+     actor gets the refusal comment and the label is removed (spec criterion
+     2).
+
+  The grant is attributed to the application's actor, not to the delivery's
+  `sender`. This is how the plan meets the spec's "a `labeled` event's grant
+  is bound to that event": the binding is to an application identified by
+  its issue-event id, and an event from one actor can never authorize
+  another actor's application (spec criterion 18).
 - **From the API**, per the spec's ordering:
   - Label absent: record the echo marker, add the label, then read
     `latestLabelApplication`. Bind only if the latest application's actor is
@@ -164,16 +180,39 @@ called for every relevant event and API request. It runs under the item
 lock and implements the spec's state rule:
 
 1. Read the PR state and the item.
-2. **Cleanup** (always, even for ended items):
+2. **Cleanup** (always, even for ended items, whatever the trigger):
    - remove `ready-for-human-review` if the head changed since the last
      clean pass, the label is absent or the PR is closed;
    - drop `queued` if the grant is no longer valid;
    - mark the item `ended` if the PR is closed;
    - on a read failure, still try to remove the ready label.
-3. **Granting** (only with a valid grant on an open PR with the label):
-   queue at most one pass at the current head. Queueing removes the ready
-   label (spec "label lifecycle").
+3. **Granting** (only with a valid grant on an open PR with the label, and
+   only for the request triggers listed below): record the request and
+   queue a pass at the current head. Queueing removes the ready label (spec
+   "label lifecycle").
 4. **Start** the queued pass if no job runs for the item.
+
+**What creates work.** Only these triggers create a request. Each carries a
+request key, and the item keeps the keys it has already served
+(`servedRequestKeys`, last 100). A trigger whose key was served creates
+nothing.
+
+| Trigger | Request key |
+| --- | --- |
+| A new grant on a label application | `label:<eventId>` |
+| An API call | `api:<uuid>`, generated per call |
+| A head SHA seen for the first time while granted (`synchronize`, or found during reconciliation) | `head:<sha>` |
+| A recorded product decision or accepted finding | `decision:<id>` |
+
+These triggers only clean up and start an already queued request. They never
+create one: `unlabeled`, `closed`, merge, job completion, the startup sweep,
+a refused event, and any reconciliation whose key was already served.
+
+The queue has one slot. A newer request replaces an older queued one, and
+both keys count as served when the pass that replaced them runs. A completed
+pass therefore cannot queue another by itself. Work stays bounded at one
+pass per label application, API call, new head or decision, as the spec
+requires.
 
 Pass start and completion re-run the validity check. Completion adds the
 ready label only if the spec's conditions all hold (current head equals the
@@ -183,8 +222,9 @@ queued follow-up (spec criteria 11 and 13). On API startup, a sweep runs
 reconciliation for active review items with a `queued` pass, after
 `reconcileOrphanedJobs`.
 
-**Re-request at the same head.** Review passes use a dedupe key of
-`<headSha>@<requestedAt>` instead of the bare SHA. That needs a new optional
+**Re-request at the same head.** Review passes use the request key as the
+job dedupe key, for example `<headSha>@label:<eventId>`, instead of the bare
+SHA. That needs a new optional
 `dedupeKey` argument to `createJobIfNoRunning`, defaulting to
 `targetRevision` so tracked items are unchanged. The running lock still
 serializes passes per item (spec criteria 1, 11 and 14).
@@ -267,9 +307,20 @@ is not called for review items, so its error handling is never reached
 
 ### API and dashboard
 
-- `POST /api/reviews` `{ prUrl }` (operator token, ADR-045). It parses the
-  URL with `parseGitHubRepoUrl`, runs eligibility, grants and reconciles as
-  above, and returns the item and the queued head or a `4xx` with a reason.
+- `POST /api/reviews` `{ prUrl }` (operator token, ADR-045). The body is
+  parsed with a Zod `.strict()` schema.
+  - A new `parsePullRequestUrl` accepts only
+    `https://github.com/<owner>/<repo>/pull/<number>`, with an optional
+    trailing slash and nothing else (no query, fragment or extra segments).
+  - Owner, repo and number are validated: `owner` against
+    `[A-Za-z0-9-]{1,39}`, `repo` against `[A-Za-z0-9._-]{1,100}` but not `.`
+    or `..`, and `number` as a positive integer below 2^31 with no leading
+    zero.
+  - Anything else gets `400` with a reason. `parseGitHubRepoUrl` is not used
+    for this.
+  - Helm then confirms through the API that the PR exists in that repo
+    (`404` if not), runs eligibility, grants and reconciles as above, and
+    returns the item and the queued head, or a `4xx` with a reason.
 - `GET /api/products/:slug/reviews` lists review items with the PR link,
   last reviewed SHA, outcome and usage (aggregated from the item's jobs, as
   the per-item usage route does).
@@ -296,11 +347,11 @@ is not called for review items, so its error handling is never reached
 
 | Test file | What it covers | Criteria |
 | --- | --- | --- |
-| `review-items.test.ts` | Reconcile: granting vs cleanup, queue, follow-up, re-request, stale clean, cancel, end, startup sweep. Uses a fake GitHub client with scripted label events, permission responses and failures. | 1, 10–14, 16, 17, 20, 21 |
-| `review-grants.test.ts` | Binding from label events and the API. The triage re-add ordering, the API race, delayed removal, permission revoked and failed lookups. | 2, 4, 12, 18, 19 |
+| `review-items.test.ts` | Reconcile: granting vs cleanup, request keys, queue, follow-up, re-request, stale clean, cancel, end, startup sweep. Job completion, a delayed `unlabeled` and the startup sweep queue nothing on their own, and repeated reconciles on a served head create no pass. Uses a fake GitHub client with scripted label events, permission responses and failures. | 1, 10–14, 16, 17, 20, 21 |
+| `review-grants.test.ts` | Binding from label events and the API. The triage re-add ordering, a same-actor remove and re-add with a delayed older event (one grant, one pass), the API race, delayed removal, permission revoked and failed lookups. | 2, 4, 12, 18, 19 |
 | `webhooks.test.ts` (extended) | New event handling, delivery dedupe, eligibility refusals and comments, other labels, comment authority on review items. Unchanged impl-path behaviour. | 1–3, 22 |
 | `webhook-parser.test.ts` (extended) | The three new variants; closed and merged unchanged. | 1, 16, 17 |
-| `reviews-route.test.ts` | `POST /api/reviews` ordering and echo, `401` without token, `4xx` cases; the list route. | 4, 23 |
+| `reviews-route.test.ts` | `POST /api/reviews` ordering and echo, `401` without token, `4xx` cases; the list route. `parsePullRequestUrl` table: valid URL, trailing slash, other host, `http`, extra segments, query, fragment, `issues` instead of `pull`, zero, leading zero, huge number, invalid owner and repo, `.` and `..`. | 4, 23 |
 | `item-store.test.ts`, `item-service.test.ts`, `writeback-backfill.test.ts`, `sync.test.ts` (extended) | `createReviewItem`; no tracker calls; guards refuse review items. | 5 |
 | `review-item-pass.test.ts` (orchestrator) | No push or remediation, adjudication without remediation, external pending, summary content, `superseded` on head mismatch, prompt `prContext`. | 6–9, 15 |
 | `reviewer-fanout.test.ts`, `code-review-loop.test.ts` | Unchanged results with defaults (`pushPatches` true); the `adjudicateFindings` refactor is behaviour-neutral. | Regression |
