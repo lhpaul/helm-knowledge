@@ -139,7 +139,8 @@ The record:
 | `reason` | Failure reason code (below), or why the record is `pending`. |
 | `reviewedSha` | For `success` and `failure`: the head the pass reviewed. |
 | `pass` | Latest generation's pass: `queuedAt`, `startedAt`, `deadlineAt`, `jobId`, `lifecycle` (the record's `lifecycle` when the pass was queued), `ownPushes` (SHAs the pass pushed itself), `closed` (a result or abandonment was recorded). |
-| `mirror` | Last status and label writes: `{ sha, state, generation, ok, attempts, nextAttemptAt }` for the status and `{ applied, ok, attempts }` for the label. |
+| `statusTarget` | The status the record calls for: `{ sha, state, reason }`, or `null` when no status may be written (`head_unverified`). Set by each record mutation, so retries and restarts read the same target. |
+| `mirror` | Last status and label writes: `{ sha, state, generation, lifecycle, ok, attempts, nextAttemptAt }` for the status and `{ applied, ok, attempts }` for the label. |
 | `superseded` | Late or stale results: `generation`, result, reviewed SHA, time. Last 20. |
 | `foreignLabelComment` | Id of the one comment posted for foreign labels (D2). |
 
@@ -162,7 +163,10 @@ The record:
   equals the record's `headSha` and the PR's live head, read through the
   API at completion. Otherwise it is superseded (spec criterion 4). A read
   failure is treated as a mismatch: the record gets `failure` with reason
-  `head_unverified`, and the status is not written on either SHA.
+  `head_unverified` and `statusTarget: null`, so no status is written on
+  either SHA, by this call, a retry or after a restart. The label is still
+  removed. The next `synchronize` or queued pass sets a new
+  `statusTarget`.
 
 **Reasons.** `needs_fixes`, `escalated:<StopRuleEscalationReason>`,
 `reviewer_unavailable`, `reviewer_timeout`, `missing_evidence`,
@@ -289,11 +293,22 @@ state. The single API process is the only writer, as for `JobStore`.
   SHA already has `success` from another lifecycle or PR, and removes the
   label (spec criteria 5 and 9). The existing scheduling logic then runs
   unchanged and queues a pass where it does today.
-- **`reconcileMirrors(pr)`**, used by the retry sweep: from the record
-  alone it re-derives the wanted status (state on `reviewedSha` for results,
-  `pending` on `headSha` otherwise) and the wanted label (present only for
-  `success` with `reviewedSha === headSha`), and writes what differs. It is
-  idempotent.
+- **`reconcileMirrors(pr)`**, run on the mirror queue after every record
+  mutation and by the retry sweep. It reads the wanted status from the
+  persisted `statusTarget` and does not re-derive it from `state`. A `null`
+  target writes no status. The wanted label is present only for `success`
+  with `reviewedSha === headSha` for the latest generation.
+  - **Status.** Commit statuses are shared by every PR at a SHA, so another
+    PR may have overwritten one since Helm last wrote it. The local
+    `mirror` entry therefore never stands in for a write. The status is
+    written whenever the `mirror` entry does not match `statusTarget` **and**
+    the record's current `lifecycle` and `generation`. Every new lifecycle
+    or generation sends a fresh write, even when the last write recorded the
+    same SHA and state (spec criterion 9, push back to a SHA). Retries of
+    one target are idempotent.
+  - **Label.** It is a per-PR value, so it is written only when it differs
+    from the `mirror` entry, plus after any `labeled` or foreign-label
+    event.
 - **`getApproval(owner, repo, n)`** returns the record for readers.
 
 **Retry sweep.** An interval in the API process (60 s, started next to the
@@ -471,7 +486,7 @@ is retrying (spec criterion 11).
 
 | Test file | What it covers | Criteria |
 | --- | --- | --- |
-| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
+| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). A push back to a SHA whose `mirror` entry already says `pending`, after another PR set `success` there, still sends a fresh `pending` write. `head_unverified` writes no status on completion, on sweep retries or after a simulated restart. Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
 | `review-approval-store.test.ts` (new) | Path validation, atomic writes, per-PR serialization, single assignment of a generation's result, `superseded` cap. | 7, 8, 10 |
 | `webhooks.test.ts` (extended) | `synchronize` from another sender: `pending` on the new head, label removed, existing dispatch logic unchanged. Own push (`ownPushes`): no lifecycle change. `labeled` from a foreign sender: removal and one comment (second occurrence updates it). From Helm's login with a `success` record: kept. Without one: removed, no comment. Other labels and PRs Helm does not handle are ignored. | 5, 6, 9 |
 | `webhook-parser.test.ts` (extended) | The `pull_request_labeled` variant; the existing variants are unchanged. | 6 |
