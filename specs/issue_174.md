@@ -141,9 +141,13 @@ never reported as passed.
   head (`pull_request` `synchronize`) queues one pass for that head.
 - **One pass at a time.** At most one pass runs per review item. Events that
   arrive while a pass runs leave at most one follow-up pass queued, for the
-  latest head; a queued pass for an older head is dropped. When the running
-  pass ends, the follow-up is dropped if the running pass already reviewed
-  that head. A running pass's result is marked with the SHA it reviewed.
+  latest head; a queued pass for an older head is dropped. A pass reviews a
+  head with a given set of recorded decisions and accepted findings. When the
+  running pass ends, the follow-up is dropped only if the running pass
+  already reviewed that head and started after the latest decision or accept
+  was recorded. A follow-up queued because of a decision recorded during the
+  running pass is kept, even at the same head. A running pass's result is
+  marked with the SHA it reviewed.
 - **Cost.** There is no cycle budget, because the author does the fixing.
   Cost is bounded by at most one pass per explicit request or new head, with
   superseded queued heads dropped. Usage is recorded per pass.
@@ -263,7 +267,9 @@ Each criterion is covered by an automated test unless marked *manual*.
     passes. No `merged`/`released` transition or release logic runs for it.
 17. **Human decisions.** On a review-item PR, a `helm:accept-finding` comment
     from a user with write access, for a MEDIUM-or-below finding, is stored
-    on the review item and queues one pass that honours it. A product decision
+    on the review item and queues one pass that honours it. If the accept is
+    recorded while a pass for the same head is running, the follow-up pass
+    still runs after it and honours the accept. A product decision
     answer is handled the same way. A comment from a user without write
     access, or on a PR without an active review item, is ignored. A HIGH or
     CRITICAL accept is ignored, as in ADR-043. The rules for `helm/impl/*`
