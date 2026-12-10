@@ -25,6 +25,26 @@ leaves the marker absent or failed, with a visible reason.
 
 ## Behaviour
 
+### Approval record (source of truth)
+
+- Helm stores one approval record per PR (repo, PR number): the head SHA, the
+  pass generation and the result (`pending`, `success`, `failure` with a
+  reason). It is written in Helm's store before any GitHub write, and it is
+  what Helm Dev, the dashboard and summaries read. The commit status and the
+  label are mirrors of it.
+- **Generations.** Each pass for a PR gets the next generation number when it
+  is queued. Queuing a pass sets the record to `pending` for that generation,
+  which invalidates any earlier approval at once, even if no GitHub write
+  succeeds. Only the latest generation may write a result to the record, the
+  status or the label. A result from an older generation is recorded as
+  superseded and writes nothing. At most one pass per PR runs at a time.
+- **Lifecycle binding.** Approval holds only for the PR's current head and the
+  latest generation. A `synchronize` event (including a push back to an
+  earlier SHA) starts a new lifecycle: the record becomes `pending` for the
+  new head until a pass reviews it. A `success` status that already exists on
+  that SHA, from an earlier lifecycle or from another PR, does not count as
+  approval for this PR.
+
 ### Commit status `helm/review`
 
 - Helm sets a commit status with context `helm/review` on the head SHA that a
@@ -35,11 +55,18 @@ leaves the marker absent or failed, with a visible reason.
   - `failure` when the pass ends needing fixes, escalated (stop rules,
     ADR-036/042), or with any reviewer unavailable, timed out or missing
     evidence. The description names the reason.
-- A status is tied to its commit, so a new push leaves the new head without
-  `helm/review` until a pass reviews it.
-- If a pass completes for a head that is no longer current, Helm still sets
-  the status on the reviewed SHA but changes nothing on the PR (see the label
-  below).
+- On `synchronize`, Helm writes `pending` on the new head right away, so a
+  status left over from an earlier lifecycle or another PR is overwritten.
+- A pass does not start until its `pending` write succeeds. If the write keeps
+  failing, the pass stays queued, the record stays `pending`, and Helm
+  retries. A stale `success` is therefore never left on a head that has a pass
+  queued or running for this PR. The record, which Helm Dev reads, is already
+  `pending`.
+- A result from a superseded generation, or for a head that is no longer
+  current, writes no status and changes nothing on the PR.
+- Commit statuses are shared by every PR pointing at the same SHA, so a
+  required `helm/review` check reflects the last lifecycle that wrote it.
+  Helm Dev and summaries use the approval record, not the status.
 
 ### Label `ready-for-human-review`
 
@@ -62,10 +89,11 @@ leaves the marker absent or failed, with a visible reason.
 
 - `AGENT.md` and specialist prompts state that agents never apply or remove
   `ready-for-human-review` or set `helm/review`, and that "ready for human
-  review" may only be reported when `helm/review` is `success` on the current
-  head.
-- Helm Dev's merge conditions in `AGENT.md` require `helm/review` `success`
-  on the head being merged, replacing the agent-observed `RESULT=clean`.
+  review" may only be reported when the approval record is `success` for the
+  PR's current head and latest generation.
+- Helm Dev's merge conditions in `AGENT.md` require that record (read from
+  the Helm API) for the head being merged, replacing the agent-observed
+  `RESULT=clean`.
 
 ## Decisions taken by the owner (2026-12-10)
 
@@ -88,27 +116,37 @@ Each criterion is covered by an automated test unless marked *manual*.
 3. **Failure reasons.** Needs fixes, each escalation reason, reviewer
    timeout, unavailable reviewer and missing or stale evidence each set
    `failure` with a description naming the reason, and leave the label off.
-4. **Stale head.** A pass that completes after a new push sets the status on
-   the old SHA only. It does not add the label, and the new head has no
-   `helm/review` status until its own pass.
+4. **Stale head.** A pass that completes after a new push writes no status
+   on the old SHA. It does not add the label. The new head shows `pending`
+   (written at `synchronize`) until its own pass completes.
 5. **New push.** `synchronize` removes the label.
 6. **Foreign label.** A `labeled` event for `ready-for-human-review` whose
    sender is not Helm's identity leads to removal and one comment. Helm's own
    additions are not removed.
-7. **Status write failure.** If the status or label API call fails, Helm logs
-   it and retries per its existing GitHub write policy. It never reports
-   success elsewhere (summary comment, dashboard) while the status write
-   failed.
-8. **Dashboard.** The item view shows the latest `helm/review` state and
-   reviewed SHA.
-9. **Docs.** `docs/review-labels.md` documents the status and label rules,
-   and how to make `helm/review` a required check. `AGENT.md` documents the
-   agent rules and the updated Helm Dev merge condition.
-10. *Manual.* On a real PR: the status goes pending → success, the label
-    appears, a push removes the label and leaves the new head without status,
-    and a hand-added label is removed. Recorded in the implementation PR.
-11. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
-    green.
+7. **Status write failure.** When the `pending` write fails, the pass does
+   not start and the record is already `pending`. With a previous `success`
+   on the same SHA, the record reports `pending`, not approval. A failed
+   result write leaves the record correct, and Helm retries the mirror.
+8. **Out-of-order completion.** Two generations on the same SHA, where the
+   newer fails and the older completes clean afterwards: the record, status
+   and label show the newer failure. The older result is recorded as
+   superseded and writes nothing.
+9. **Reused SHA.** A push back to an SHA that already has `helm/review`
+   `success` (same PR or another PR) sets `pending` on it and leaves the
+   record `pending` until a pass for this lifecycle completes. The earlier
+   status is never treated as approval.
+10. **Queued invalidation.** Queuing a pass at a head whose record is
+     `success` sets the record to `pending` before any GitHub call.
+11. **Dashboard.** The item view shows the latest `helm/review` state and
+    reviewed SHA.
+12. **Docs.** `docs/review-labels.md` documents the status and label rules,
+    and how to make `helm/review` a required check. `AGENT.md` documents the
+    agent rules and the updated Helm Dev merge condition.
+13. *Manual.* On a real PR: the status goes pending → success, the label
+     appears, a push removes the label and leaves the new head without status,
+     and a hand-added label is removed. Recorded in the implementation PR.
+14. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
+     green.
 
 ## Out of Scope
 
