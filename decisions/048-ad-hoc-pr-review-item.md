@@ -65,6 +65,10 @@ Reviewing such a PR in Helm means accepting things Helm has not had so far:
   replaced by "the PR has an active review item". Write access, the
   MEDIUM-and-below ceiling for accepts, marker formats and matching are
   unchanged. The rule for `helm/impl/*` PRs is unchanged.
+- **State rule.** Webhook events only trigger work. Before queueing or
+  starting a pass, or adding or removing `ready-for-human-review`, Helm reads
+  the current PR state from GitHub and the review item's state. It acts only
+  if that state still allows the action, and does nothing if the read fails.
 - Reviewers judge the PR title, body and diff against the code repo's
   `REVIEW.md` and the product knowledge. Spec- and plan-dependent checks are
   reported as not applicable, never as passed.

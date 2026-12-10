@@ -35,6 +35,24 @@ result is posted on the PR. Helm never pushes to the PR and never merges.
 
 ## Behaviour
 
+### State rule: events trigger, current state decides
+
+GitHub can deliver webhook events late, more than once or out of order. Helm
+therefore uses events only as triggers and never as state. Before each action
+below, Helm reads the current state fresh from the GitHub API (PR open or
+closed, current head SHA, whether `helm:review` is present) and from the
+review item (active or ended, grant valid, queued passes, latest decision).
+The actions are: queueing a pass, starting a pass, and adding or removing
+`ready-for-human-review`. It acts only if that state still allows the action.
+Concretely:
+
+- A request (label event, API call or decision) queues a pass at the PR's
+  current head at handling time, never at the SHA in the event payload.
+- An event that finds the item ended, the label absent, or the PR closed does
+  nothing beyond logging.
+- If the GitHub read fails, Helm does not act (fails closed). A failed read
+  never adds `ready-for-human-review`.
+
 ### Trigger
 
 - Adding the label `helm:review` to an open PR requests a review. Helm acts on
@@ -174,9 +192,11 @@ product decisions ([ADR-037](../decisions/037-review-adjudicator.md)):
 - **Label lifecycle.** Helm removes `ready-for-human-review` when a pass is
   queued for the PR, whether from a new head, an explicit request or a
   decision. A pass that completes clean adds the label only if, at
-  completion, its head is still the PR's current head, no follow-up pass is
-  queued, and no decision or accepted finding was recorded after it started.
-  Otherwise it posts its result and leaves the label to the newer pass.
+  completion and per the state rule, all of these hold: the PR is open,
+  `helm:review` is present, the review item is active with a valid grant,
+  the pass's head is still the PR's current head, no follow-up pass is
+  queued, and no decision or accepted finding was recorded after the pass
+  started. Otherwise it posts its result and does not add the label.
 - **Clean**, meaning no blocking findings at the current head: Helm adds
   `ready-for-human-review`, as defined in Helm's `docs/review-labels.md`.
 - **Needs fixes:** Helm posts the summary with blocking findings, and
@@ -208,7 +228,8 @@ Each criterion is covered by an automated test unless marked *manual*.
 1. **Label trigger.** A signed `pull_request` `labeled` event adding
    `helm:review` to an eligible PR, from a sender with write permission,
    creates (or reuses) the review item, stores the grant and queues exactly
-   one pass at the event's head SHA. Re-delivery of the same webhook delivery
+   one pass at the PR's current head, read from GitHub when the event is
+   handled (not the SHA in the payload). Re-delivery of the same webhook delivery
    does not queue a second pass. Removing and re-adding the label at a head
    with a completed pass queues one fresh pass. A request while a pass for
    the same head is queued or running queues nothing.
@@ -269,10 +290,18 @@ Each criterion is covered by an automated test unless marked *manual*.
 15. **Unavailable reviewer.** A reviewer timeout or missing head evidence
     yields an "unavailable" summary and never adds `ready-for-human-review`.
 16. **Cancel.** Removing `helm:review` clears the grant and drops queued
-    passes. A running pass completes and posts its result.
+    passes. A running pass completes and posts its result but does not add
+    `ready-for-human-review`, even if it is clean.
 17. **End.** A `closed` event (merged or not) ends the item and drops queued
-    passes. No `merged`/`released` transition or release logic runs for it.
-18. **Human decisions.** On a review-item PR, a `helm:accept-finding` comment
+    passes. A running pass that completes after closure does not add
+    `ready-for-human-review`. No `merged`/`released` transition or release
+    logic runs for it.
+18. **Out-of-order delivery.** If a push is processed before a delayed
+    `labeled` event, the request reviews the PR's current head, not the
+    head in the delayed payload. A delayed event that arrives after the label
+    was removed or the PR was closed queues nothing. If the GitHub state read
+    fails, nothing is queued and no label is added.
+19. **Human decisions.** On a review-item PR, a `helm:accept-finding` comment
     from a user with write access, for a MEDIUM-or-below finding, is stored
     on the review item and queues one pass that honours it. If the accept is
     recorded while a pass for the same head is running, the follow-up pass
@@ -281,16 +310,16 @@ Each criterion is covered by an automated test unless marked *manual*.
     access, or on a PR without an active review item, is ignored. A HIGH or
     CRITICAL accept is ignored, as in ADR-043. The rules for `helm/impl/*`
     PRs are unchanged.
-19. **Dashboard.** Review items are listed separately from tracked items (or
+20. **Dashboard.** Review items are listed separately from tracked items (or
     clearly marked), with PR link, last reviewed SHA, outcome and usage.
-20. **Label exists.** `scripts/ensure-review-labels.sh` creates `helm:review`
+21. **Label exists.** `scripts/ensure-review-labels.sh` creates `helm:review`
     in addition to `ready-for-human-review`.
-21. *Manual.* From a machine other than the Helm host: push a branch, open a
+22. *Manual.* From a machine other than the Helm host: push a branch, open a
     PR in a registered repo, add `helm:review`, and observe the summary
     comment for the head SHA posted by the running instance. Push a fix and
     observe a re-review of the new head. Record both in the implementation
     PR.
-22. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
+23. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
     green.
 
 ## Rollout
