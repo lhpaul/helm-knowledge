@@ -1,7 +1,7 @@
 # issue_175 — Specification
 
-> **Status: draft.** Owner decisions D1–D3 below are open; each lists a
-> recommended default. Risk: **medium** (changes the merge signal that humans
+> **Status: ready.** Owner decisions D1–D3 taken 2026-12-10 (all as
+> recommended). Risk: **medium** (changes the merge signal that humans
 > and Helm Dev rely on; can be made a required check).
 
 ## Context
@@ -48,7 +48,7 @@ leaves the marker absent or failed, with a visible reason.
 - Helm removes it when a new head arrives (`synchronize`), when a pass is
   queued or started, and when a pass ends with `failure`.
 - **Foreign label.** If the label is added by any identity other than Helm's
-  own, Helm removes it and comments once that only Helm applies it. See D2.
+  own, Helm removes it and comments once that only Helm applies it (D2).
 
 ### Scope
 
@@ -56,7 +56,7 @@ leaves the marker absent or failed, with a visible reason.
   tracked items and, once lhpaul/helm#174 ships, ad-hoc review items. #174's
   label lifecycle is implemented by this mechanism, not separately.
 - Spec and plan artifact PRs (early artifact loop, ADR-040) get the same
-  status. See D3.
+  status and label rules (D3).
 
 ### Agents
 
@@ -67,15 +67,15 @@ leaves the marker absent or failed, with a visible reason.
 - Helm Dev's merge conditions in `AGENT.md` require `helm/review` `success`
   on the head being merged, replacing the agent-observed `RESULT=clean`.
 
-## Decisions for the owner
+## Decisions taken by the owner (2026-12-10)
 
-- **D1 — Required check.** Recommended: document how to make `helm/review` a
-  required status check in branch protection, but do not change any repo's
-  protection in this item (that is an operator action).
-- **D2 — Foreign labels.** Recommended: remove and comment. Alternative: leave
-  it and rely on the status alone.
-- **D3 — Artifact PRs.** Recommended: include spec/plan PRs, so the rule is
-  the same everywhere.
+- **D1 — Required check.** Document how to make `helm/review` a required
+  status check in branch protection. This item changes no repo's protection;
+  that is an operator action.
+- **D2 — Foreign labels.** Helm removes a `ready-for-human-review` label added
+  by any other identity and comments once.
+- **D3 — Artifact PRs.** Spec and plan PRs get the same status and label
+  rules.
 
 ## Acceptance Criteria
 
