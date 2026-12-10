@@ -201,8 +201,23 @@ nothing.
 | --- | --- |
 | A new grant on a label application | `label:<eventId>` |
 | An API call | `api:<uuid>`, generated per call |
-| A head SHA seen for the first time while granted (`synchronize`, or found during reconciliation) | `head:<sha>` |
+| A head change while granted: the current head differs from the item's `lastSeenHead` (`synchronize`, or found during reconciliation) | `head:<sha>#<seq>`, where `seq` increments on every head change |
 | A recorded product decision or accepted finding | `decision:<id>` |
+
+`lastSeenHead` is updated on every reconciliation that reads the head, even
+without a grant. Repeated deliveries for the same head find no change and
+create nothing. A return to an earlier commit (A, then B, then A) is a
+change, so it gets a new `seq` and a pass.
+
+**Suppression for an in-flight head.** An explicit request (label
+application or API call) whose current head already has a queued or running
+pass creates nothing, and its key is recorded as served. The spec requires
+this. A decision or accepted finding is the exception:
+
+- if a pass for the same head is **running** and started before the decision
+  was recorded, the decision still queues a follow-up;
+- if a pass for the same head is only **queued**, the decision is absorbed,
+  because that pass will read it when it starts.
 
 These triggers only clean up and start an already queued request. They never
 create one: `unlabeled`, `closed`, merge, job completion, the startup sweep,
@@ -347,7 +362,7 @@ is not called for review items, so its error handling is never reached
 
 | Test file | What it covers | Criteria |
 | --- | --- | --- |
-| `review-items.test.ts` | Reconcile: granting vs cleanup, request keys, queue, follow-up, re-request, stale clean, cancel, end, startup sweep. Job completion, a delayed `unlabeled` and the startup sweep queue nothing on their own, and repeated reconciles on a served head create no pass. Uses a fake GitHub client with scripted label events, permission responses and failures. | 1, 10–14, 16, 17, 20, 21 |
+| `review-items.test.ts` | Reconcile: granting vs cleanup, request keys, queue, follow-up, re-request, stale clean, cancel, end, startup sweep. Job completion, a delayed `unlabeled` and the startup sweep queue nothing on their own. Repeated deliveries for one head create one pass, and A → B → A creates three. An API call or a label re-add while a pass for the current head is queued or running creates nothing. A decision during a running same-head pass creates one follow-up, and during a queued one creates none. Uses a fake GitHub client with scripted label events, permission responses and failures. | 1, 10–14, 16, 17, 20, 21 |
 | `review-grants.test.ts` | Binding from label events and the API. The triage re-add ordering, a same-actor remove and re-add with a delayed older event (one grant, one pass), the API race, delayed removal, permission revoked and failed lookups. | 2, 4, 12, 18, 19 |
 | `webhooks.test.ts` (extended) | New event handling, delivery dedupe, eligibility refusals and comments, other labels, comment authority on review items. Unchanged impl-path behaviour. | 1–3, 22 |
 | `webhook-parser.test.ts` (extended) | The three new variants; closed and merged unchanged. | 1, 16, 17 |
