@@ -1,0 +1,233 @@
+# issue_174 — Specification
+
+> **Status: draft.** Owner decisions D1–D4 below are open; each lists a
+> recommended default. Risk: **medium** for findings-only review (new webhook
+> trigger that runs agents on the Helm host), **high** if D2 allows
+> remediation (Helm pushes commits to a branch it did not create).
+
+## Context
+
+Helm's review loop ([ADR-036](../decisions/036-pr-review-loop-external-adapter.md)
+to [ADR-044](../decisions/044-mechanical-review-scope-gates.md)) runs internal
+reviewers in parallel, the configured external reviewer, the adjudicator, a
+remediation pass, sticky-finding tracking and the stop rules with a lifetime
+budget. It only runs for a Helm item that reached `code-review` from
+`in-development` on a `helm/impl/<externalId>` branch.
+
+Small fixes and improvements are often made outside the Helm workflow: on a
+second development machine, on a hand-named branch, with no tracker item,
+spec or plan. Their PRs get no Helm review (lhpaul/helm#174). Today an agent runs ADF's local
+reviewer by hand (Helm `AGENT.md`, "Reviewer loop básico"), which needs the
+reviewer CLIs and logins on whichever machine opened the PR.
+
+ADF covers this case with a standalone reviewer loop (`/run-reviewer-loop`,
+Protocol 93) that targets any open PR. This spec adds the equivalent to Helm.
+It reuses the existing loop and adds a new way in. It does not port ADF's
+implementation.
+
+## Goal
+
+From any machine that can label a GitHub PR, the owner can ask the running
+Helm instance to review a PR in a registered product's code repo. The review
+runs on the Helm host with that product's reviewers and review config. The
+result is posted on the PR. Helm never merges.
+
+## Behaviour
+
+### Trigger
+
+- Adding the label `helm:review` to an open PR requests a review. Helm acts on
+  the `pull_request` webhook with `action: labeled`, which reaches the
+  existing signed `POST /api/webhooks/github` route. No new public route and
+  no operator token are needed on the requesting machine.
+- A secondary trigger, `POST /api/reviews` with a PR URL behind the operator
+  token ([ADR-045](../decisions/045-api-operator-auth.md)), does the same
+  thing for the dashboard and scripts. It applies the label so both paths
+  converge on a single state.
+- Removing `helm:review` cancels a queued pass and stops further passes. A
+  pass that is already running finishes and posts its result.
+
+### Eligibility (checked on every trigger, before any agent runs)
+
+1. The base repository is a `code_repos` entry of a product in the instance's
+   registry. Otherwise Helm ignores the event and logs one line (no PR
+   comment, since the repo is not Helm's).
+2. The PR is open and its head branch lives in the same repository as its
+   base. Fork PRs are refused, because reviewers run agents against the
+   checked-out head.
+3. The user who added the label (`sender`) has write, maintain or admin
+   permission on the repository, checked through the GitHub API at trigger
+   time. Otherwise Helm comments once that the request was refused and
+   removes the label.
+4. The head branch is not a Helm workflow branch (`helm/spec/*`, `helm/plan/*`,
+   `helm/impl/*`). Those already have a review loop. Helm comments that the
+   request is redundant and does nothing else.
+5. The head branch is not `release/*`, matching ADF's release exemption. Helm
+   comments and does nothing else.
+
+### Review item
+
+- Helm records one review item per PR, keyed by repo and PR number, with an
+  `externalId` that satisfies `EXTERNAL_ID_REGEX` (for example
+  `pr-<repo>-<number>`; the exact format is a plan decision). It is stored in
+  the product's item store and visibly distinguished from tracked items.
+- A review item has no tracker issue. Helm writes nothing to the issue
+  tracker for it: no stage writeback ([ADR-033](../decisions/033-tracker-writeback.md))
+  and no project item.
+- It carries the same durable state as a tracked item where that applies:
+  review-loop ledger ([ADR-042](../decisions/042-cumulative-review-loop-budget.md)),
+  resolved product decisions, accepted findings
+  (`helm:accept-finding`, [ADR-043](../decisions/043-sticky-fidelity-churn-controls.md))
+  and usage records ([ADR-046](../decisions/046-usage-record-storage.md)).
+- When the PR is merged or closed, the review item ends. Queued work is
+  dropped, and it never moves to `merged`/`released` or triggers release
+  logic.
+
+### Review context
+
+There is no spec or plan. Reviewers and the adjudicator receive:
+
+- the PR title, body and diff against its base at the exact head SHA;
+- the code repo's `REVIEW.md` and agent guidance, as today;
+- the product's knowledge context that does not depend on an item:
+  `strategy.md`, ADRs, `false-positives.md` and settled product decisions.
+
+Spec- or plan-dependent checks, such as contract drift
+([ADR-027](../decisions/027-contract-drift-validation.md)) and spec fidelity,
+are skipped and reported as "not applicable: no spec" in the summary. They are
+never reported as passed.
+
+### Passes
+
+- **Findings-only (default).** A pass runs the configured internal reviewers
+  and external reviewer at the current head and adjudicates, then posts or
+  updates the `helm:review-loop-summary` comment with the findings, their
+  severity and the reviewed SHA. No commits are pushed.
+- **New head.** While `helm:review` is on the PR, each new head
+  (`pull_request` `synchronize`) queues one pass for the latest head only. A
+  pass for an outdated head that is still queued is dropped. A pass that is
+  running finishes, and its result is marked as belonging to the old SHA.
+- **Remediation (opt-in, see D2).** With `helm:review-fix` also on the PR, the
+  loop runs as it does for tracked items: remediation pushes fix commits to
+  the PR branch, then a re-review runs, under the same stop rules and
+  budgets.
+- **Budget.** Ad-hoc passes count against the item's lifetime budget
+  (`max_cycles_cumulative`). Exhausting it, or the no-progress rule, posts the
+  `helm:review-loop-escalation` comment and stops passes until the label is
+  removed and added again (see D3).
+
+### Outcome
+
+- **Clean**, meaning no blocking findings at the current head: Helm adds
+  `ready-for-human-review`, as defined in Helm's `docs/review-labels.md`. A
+  new push removes it until the new head is clean.
+- **Needs fixes:** Helm posts the summary with blocking findings and leaves
+  `ready-for-human-review` off.
+- **Unavailable**, when a reviewer times out, fails or has no evidence for the
+  head: Helm says so in the summary and never reports clean.
+- Helm never merges, approves or requests changes as a GitHub review.
+
+## Decisions for the owner
+
+- **D1 — Trigger labels.** Recommended: `helm:review` to request and
+  `helm:review-fix` to allow remediation. Neither collides with the
+  `helm:<stage>` labels Helm uses on Linear.
+- **D2 — Remediation on ad-hoc PRs.** Recommended: findings-only by default,
+  with remediation only while `helm:review-fix` is present. The alternative
+  is findings-only with no remediation in this item at all, which would lower
+  the risk to medium. Remediation pushes from the Helm host to a branch the
+  owner may still be editing on another machine.
+- **D3 — Budget on re-request.** Recommended: removing and re-adding
+  `helm:review` does not reset the lifetime budget (same as ADR-042). An
+  explicit operator endpoint resets it.
+- **D4 — Does this need an ADR?** Recommended: yes, a short ADR for the
+  "review item" kind (no tracker, no spec, a branch Helm did not create) and
+  the label trust rule, accepted before the plan.
+
+## Acceptance Criteria
+
+Each criterion is covered by an automated test unless marked *manual*.
+
+1. **Label trigger.** A signed `pull_request` `labeled` event adding
+   `helm:review` to an eligible PR creates (or reuses) the review item and
+   queues exactly one pass at the event's head SHA. Re-delivery of the same
+   event does not queue a second pass.
+2. **Eligibility.** Each case below queues no pass and runs no agent, with the
+   stated visible effect:
+   - repo not in the registry: ignored, logged, no comment;
+   - fork head: comment, no pass;
+   - sender without write permission, or permission lookup failure: comment,
+     label removed, no pass (fails closed);
+   - `helm/*` head: comment, no pass;
+   - `release/*` head: comment, no pass;
+   - closed PR: no pass.
+3. **Other labels ignored.** `labeled` events for other labels do not create
+   items or passes.
+4. **API trigger.** `POST /api/reviews` with a valid PR URL and the operator
+   token applies the label and leads to the same item and pass as the label
+   path. Without the token it gets `401` (ADR-045). An invalid or ineligible
+   URL gets `4xx` with a reason and creates nothing.
+5. **No tracker writes.** Creating, reviewing and ending a review item makes
+   no call to the issue-tracker adapter.
+6. **Context.** The reviewer and adjudicator inputs contain the PR title,
+   body, diff at the head SHA and the product knowledge context, and no spec
+   or plan. Spec-dependent checks appear as "not applicable: no spec" in the
+   summary.
+7. **Findings-only.** Without `helm:review-fix`, a pass with blocking findings
+   posts or updates the summary, pushes no commit and does not add
+   `ready-for-human-review`.
+8. **Clean.** A pass with zero blocking findings at the current head adds
+   `ready-for-human-review`, and the summary names the reviewed SHA.
+9. **New head.** A `synchronize` event removes `ready-for-human-review` and
+   queues one pass for the new head. Two pushes in quick succession result in
+   one pass for the latest head. A result for an older head never adds the
+   label.
+10. **Unavailable reviewer.** A reviewer timeout or missing head evidence
+    yields an "unavailable" summary and never adds `ready-for-human-review`.
+11. **Remediation opt-in** (if D2 keeps it). With `helm:review-fix`, the loop
+    runs remediation and re-review under the existing stop rules. Without the
+    label, the remediation specialist is never dispatched.
+12. **Budget.** Passes increment the item's ledger. When the budget or the
+    no-progress rule triggers, Helm posts the escalation comment and does
+    not queue further passes until the label is removed and re-added. Per D3,
+    that does not reset the ledger.
+13. **Cancel.** Removing `helm:review` drops queued passes. A running pass
+    completes and posts its result.
+14. **End.** A `closed` event (merged or not) ends the item and drops queued
+    passes. No `merged`/`released` transition or release logic runs for it.
+15. **Accept finding.** `helm:accept-finding` on an ad-hoc PR records the
+    acceptance on its review item, and the next pass honours it.
+16. **Dashboard.** Review items are listed separately from tracked items (or
+    clearly marked), with PR link, last reviewed SHA, outcome and usage.
+17. **Labels exist.** `scripts/ensure-review-labels.sh` creates `helm:review`
+    and `helm:review-fix` in addition to `ready-for-human-review`.
+18. *Manual.* From a machine other than the Helm host: push a branch, open a
+    PR in a registered repo, add `helm:review`, and observe the summary
+    comment for the head SHA posted by the running instance. Push a fix and
+    observe a re-review of the new head. Record both in the implementation
+    PR.
+19. **Gate.** `pnpm install --frozen-lockfile && pnpm lint && pnpm test` is
+    green.
+
+## Rollout
+
+- Run the label script on each registered code repo, and confirm the repo
+  webhook delivers "Pull requests" events (already required for merge
+  reconciliation).
+- Update Helm `AGENT.md` ("Reviewer loop básico") to point at `helm:review`
+  for out-of-workflow PRs. Keep the manual local-reviewer instructions as a
+  fallback for when the instance is down.
+- `docs/review-labels.md` documents the new labels. CHANGELOG `[Unreleased]`
+  gets an Added entry.
+
+## Out of Scope
+
+- Merging, approving, or GitHub "request changes" reviews.
+- PRs from forks and repos outside the registry.
+- Creating or linking tracker issues for ad-hoc PRs, and promoting an ad-hoc
+  PR into a tracked item.
+- Running the review on the machine that opened the PR, or any client CLI.
+- Porting ADF's `pr-review-loop.sh`, its multi-phase draft/ready reviewer
+  lists, or its CI loop. CI status is reported as already shown on GitHub,
+  not driven by Helm.
+- Changes to the review loop for tracked items.
