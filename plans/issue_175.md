@@ -1,0 +1,525 @@
+# issue_175 — Implementation Plan
+
+> **Status: draft.** Implements [specs/issue_175.md](../specs/issue_175.md)
+> (Status: ready; owner decisions D1–D3 taken 2026-12-10) for
+> lhpaul/helm#175. Awaiting the owner's review. Nothing is implemented yet
+> and no code PR exists in `lhpaul/helm`. Code references are to
+> `lhpaul/helm` `develop` as read on 2026-12-10. Related: lhpaul/helm#174
+> ([plans/issue_174.md](issue_174.md), [ADR-048](../decisions/048-ad-hoc-pr-review-item.md)).
+
+## Risk and deployment impact
+
+- **Estimated risk: medium**, as in the spec. The change replaces the merge
+  signal that humans and Helm Dev read, adds a per-PR record to Helm's store,
+  and touches the review-loop result, the dispatch scheduler, the job store
+  and the webhook route. Review behaviour itself (reviewers, remediation,
+  stop rules, adjudication) does not change: every orchestrator change is an
+  added result field or an optional callback whose default is today's
+  behaviour, and the existing tests must stay green unchanged.
+- **Security-relevant parts** are the generation fencing, the identity check
+  for foreign labels and the read endpoint Helm Dev uses to merge. The API PR
+  that carries them gets a second independent reviewer (the repo guidance
+  calls for one on security boundaries).
+- **Data migration: none.** Approval records are new files under
+  `HELM_DATA_DIR`. A PR with no record has no approval, which is the correct
+  reading for every PR reviewed before this ships.
+- **New dependencies: none.** GitHub calls use the existing `fetch` helpers
+  with timeouts.
+- **Configuration on a deployed instance:**
+  - the GitHub token must be able to write commit statuses (classic token:
+    `repo`; fine-grained token: "Commit statuses: write") and labels and
+    comments ("Pull requests: write", "Issues: write") on every code repo and
+    on the knowledge repo. Labels and comments are already needed today;
+    commit statuses are new;
+  - the operator runs `scripts/ensure-review-labels.sh --repo <knowledge repo>`
+    once, because D3 puts the label on spec and plan PRs;
+  - one optional product setting, `review.loop.pass_timeout_sec` (see
+    "Pass timeout"), with a default.
+- **Workflows and deploy:** no change to `.github/workflows`, deploy or
+  branch protection. Making `helm/review` a required check is documented
+  only (D1); this item changes no repo's protection.
+- **Rollback:** revert the code PRs. Approval-record files are inert once
+  the code that reads them is gone. `helm/review` statuses already on
+  commits stay as history and gate nothing unless an operator made the check
+  required, in which case the operator removes it from branch protection
+  first (the docs say so). The `ready-for-human-review` label goes back to
+  being applied by convention, and the `AGENT.md` change is reverted with
+  the docs PR.
+
+## What the current code gives and lacks
+
+Facts that shape the design (file references in `lhpaul/helm`):
+
+1. **No code applies the gate label.** `ready-for-human-review` appears only
+   in `docs/review-labels.md` and `scripts/ensure-review-labels.sh`
+   (`REQUIRED_LABELS`). Agents apply it by hand, following `AGENT.md`
+   ("Reviewer loop básico").
+2. **No commit-status writer.** Helm only reads combined statuses
+   (`apps/api/src/services/coderabbit-review-loader.ts`). There is no label,
+   status or authenticated-login helper; `authorHasWriteAccess`
+   (`apps/api/src/services/github-pr.ts`) is the only permission read.
+3. **The loop result carries no verdict or reviewed head.**
+   `runCodeReviewLoop` (`packages/orchestrator/src/review-loop/code-review-loop.ts`)
+   returns `CodeReviewLoopResult` with `status: 'done' | 'error' | 'deferred'`,
+   `escalated` and `escalationReason` (`StopRuleEscalationReason`:
+   `max_cycles`, `max_cycles_cumulative`, `no_progress`,
+   `adjudication_conflict`, `external_escalate`, `external_repeated_skip`).
+   `done` is returned both for a clean external result and for an external
+   reviewer that is not configured, and `error` covers reviewer fan-out
+   errors, escalations and remediation errors alike. Nothing says which head
+   the final review looked at.
+4. **One loop job reviews several heads.** A `reviewer-fanout` job runs the
+   bounded review ↔ remediation loop (ADR-036). Remediation pushes through
+   `pushReviewerPatches` (`packages/orchestrator/src/specialists/code-workspace.ts`)
+   and the artifact loop through `early-remediator.ts`, then the loop reviews
+   the new head in the same job. `runExternalReviewWithStopRule` already
+   re-reads the head with `resolveCurrentHeadRevision` and retries when it
+   moved (#117).
+5. **Spec and plan PRs use the same loop.** `runEarlyArtifactReviewLoop`
+   wraps `runCodeReviewLoop` with the knowledge repo and `helm/spec/<id>` or
+   `helm/plan/<id>` (ADR-040), dispatched as `spec-draft-reviewer` and
+   `plan-draft-reviewer` (`packages/orchestrator/src/dispatcher.ts`).
+6. **Synchronize handling is per item and stage.** The webhook route
+   (`apps/api/src/routes/webhooks.ts`, `pull_request_synchronized` branch)
+   schedules a review only for `helm/impl/*` in `code-review` and for
+   `helm/spec|plan/*` in a draft stage, and ignores pushes whose sender is in
+   the hard-coded `ORCHESTRATOR_SENDER_LOGINS` (`helm-bot`). Helm's commits
+   carry `helm-bot` as git author, but the push is made with the configured
+   token, so the webhook `sender` is the token's account.
+7. **The parser drops label events.** `webhook-parser.ts`
+   (`packages/adapters/src/github-projects/`) turns every `pull_request`
+   action other than `synchronize`, draft `opened`/`reopened` and merged
+   `closed` into `unknown`.
+8. **Jobs.** `JobStore.createJobIfNoRunning` (`apps/api/src/services/job-store.ts`)
+   allows one running job per `(productSlug, externalId)` and treats the same
+   `targetRevision` in `running` or `done` as a duplicate. A push back to an
+   earlier SHA is therefore deduped against the old, finished job.
+   `Job.status` is `running | done | error | cancelled | deferred`.
+9. **No pass timeout.** No job has a deadline. Specialist sessions have their
+   own timeouts (`specialists/timeout.ts`), but a job that hangs stays
+   `running` until the process restarts, when `reconcileOrphanedJobs` marks
+   it `error` (called from `apps/api/src/index.ts`).
+10. **Deferred external reviews.** A pass whose external reviewer is still
+    analysing ends `deferred` and parks an intent in the review-dispatch
+    outbox; readiness or `check_run` resumes it as a new job, and
+    `sweepExpiredPendingExternalReviews` drops intents older than
+    `max_defer_sec` (`apps/api/src/services/dispatch-scheduler.ts`,
+    `review-dispatch-outbox.ts`).
+11. **Dispatch entry points.** `scheduleItemDispatch` creates the job and
+    `runDispatchJob` runs it; `persistReviewDispatchIntent` and
+    `replayPendingReviewDispatchForItem` hold and replay dispatches that
+    could not start.
+12. **Dashboard.** `GET /api/products/:slug/items/:externalId`
+    (`apps/api/src/routes/products.ts`) returns the `ItemState`, and
+    `apps/web/src/views/ItemDetail.tsx` shows the stage and history only.
+13. **Prompts.** No specialist prompt mentions the gate label today.
+
+## Design
+
+### Approval record and store
+
+A new `ReviewApprovalStore` (`apps/api/src/services/review-approval-store.ts`)
+keeps one JSON file per PR at
+`data/review-approvals/<owner>/<repo>/<number>.json`, written with
+`writeJsonAtomic` (`@helm/storage`). Owner and repo are lowercased and
+validated (`[a-z0-9-]{1,39}` and `[a-z0-9._-]{1,100}`, not `.` or `..`); the
+number is a positive integer. All mutations of one record run through a
+per-PR in-process queue, as `JobStore` does for job files (single writer).
+
+The record:
+
+| Field | Meaning |
+| --- | --- |
+| `owner`, `repo`, `prNumber` | The PR (record key). |
+| `productSlug`, `externalId`, `artifact` | Owner of the PR in Helm: `impl`, `spec`, `plan`, or `review` (a #174 review item). |
+| `headSha` | The PR's current head as Helm last learned it (queue, `synchronize`, own push). |
+| `lifecycle` | Incremented on every `synchronize` that is not Helm's own push. |
+| `generation` | Latest pass generation for this PR. |
+| `state` | `pending`, `success` or `failure`. |
+| `reason` | Failure reason code (below), or why the record is `pending`. |
+| `reviewedSha` | For `success` and `failure`: the head the pass reviewed. |
+| `pass` | Latest generation's pass: `queuedAt`, `startedAt`, `deadlineAt`, `jobId`, `ownPushes` (SHAs the pass pushed itself), `closed` (a result or abandonment was recorded). |
+| `mirror` | Last status and label writes: `{ sha, state, generation, ok, attempts, nextAttemptAt }` for the status and `{ applied, ok, attempts }` for the label. |
+| `superseded` | Late or stale results: `generation`, result, reviewed SHA, time. Last 20. |
+| `foreignLabelComment` | Id of the one comment posted for foreign labels (D2). |
+
+**Generations** (spec "Approval record"):
+
+- `queuePass(pr, head, trigger)` increments `generation`, sets
+  `state: pending`, `headSha: head`, a fresh `pass`, and the label's desired
+  state to absent. It writes the record **before any GitHub call** (spec
+  criterion 10). It is called wherever a review pass is queued:
+  `scheduleItemDispatch` and `persistReviewDispatchIntent` for
+  `reviewer-fanout`, `spec-draft-reviewer` and `plan-draft-reviewer`, and
+  #174's review-item queue. A dispatch refused as a duplicate of a running
+  pass for the same lifecycle queues nothing.
+- **Single assignment.** A generation's result slot takes one value. The
+  first of: the pass result, abandonment after its deadline, or the restart
+  orphan sweep. Any later result for that generation, and any result for a
+  generation lower than `generation`, is appended to `superseded` and writes
+  nothing to the record, the status or the label (spec criterion 8).
+- **Lifecycle binding.** A result is applied only if its `reviewedSha`
+  equals the record's `headSha` and the PR's live head, read through the
+  API at completion. Otherwise it is superseded (spec criterion 4). A read
+  failure is treated as a mismatch: the record gets `failure` with reason
+  `head_unverified`, and the status is not written on either SHA.
+
+**Reasons.** `needs_fixes`, `escalated:<StopRuleEscalationReason>`,
+`reviewer_unavailable`, `reviewer_timeout`, `missing_evidence`,
+`pass_timeout`, `pass_interrupted`, `pass_error`, `head_unverified`. The
+status description is a fixed short text per reason (under GitHub's 140
+characters, for example "Escalated: no progress (ADR-036)"). It never
+carries internal messages or paths.
+
+### Pass results from the loop (orchestrator)
+
+`CodeReviewLoopResult` gains `approval?: { verdict, reason?, reviewedSha? }`,
+computed at each return of `runCodeReviewLoop`. Existing fields and
+behaviour are unchanged; the API decides what to write.
+
+- **`clean`** only when all of these hold:
+  - the final fan-out ran every configured internal reviewer for one head,
+    with `fanout.status !== 'error'`;
+  - the external reviewer returned `clean` for that same head, or is
+    `not_configured` (no evidence is required from a reviewer that is not
+    configured);
+  - zero blocking findings remain after false-positive and accepted-finding
+    suppression;
+  - `resolveCurrentHeadRevision` at the end returns that head. A failed
+    lookup means `missing_evidence`.
+
+  `reviewedSha` is that head.
+- **`needs_fixes`**: blocking findings remain and the pass ends without
+  remediating them. This happens in #174's findings-only pass; tracked
+  items remediate until clean or escalation.
+- **`escalated`**: every `escalateFromStopRule` exit, the external
+  `escalate` outcome and adjudication conflicts, with their reason.
+- **`reviewer_unavailable`** / **`reviewer_timeout`**: a fan-out error, an
+  external `skipped: unavailable` that ends the pass, or a specialist session
+  timeout (`resolveSpecialistTimeoutMs`). The fan-out error text tells them
+  apart.
+- **`missing_evidence`**: an external result for another head that is still
+  stale after `MAX_HEAD_CHANGE_RETRIES`, or a failed head lookup.
+- **`deferred`**: no verdict. The record stays `pending` (below).
+
+Two optional callbacks are added to `RunCodeReviewLoopParams` and threaded
+through `dispatchStageHandler` options, like `onExternalReviewPending`:
+
+- `onReviewHead(sha)`: called before each fan-out cycle with the head it
+  will review. The API moves the record's `headSha` within the same
+  generation and writes `pending` on that SHA.
+- `onBeforeOwnPush(sha)`: called by `pushReviewerPatches` and the
+  early-remediator push after the commit and before `git push`. The API adds
+  the SHA to `pass.ownPushes` and awaits the write, so the `synchronize`
+  webhook for Helm's own push always finds it.
+
+Tracked items that pass no callbacks behave exactly as today.
+
+### Approval service (new `apps/api/src/services/review-approval.ts`)
+
+All writes to the record and its mirrors go through this service. Each
+operation writes the record first, then the status, then the label. A
+mirror write runs only if, after re-reading the record, the operation's
+generation is still the latest and its SHA is still `headSha`.
+
+- **`queuePass`** as above, then removes the label (best effort; a failure
+  is recorded and retried).
+- **`startPass(generation)`**, called by `runDispatchJob` before
+  `dispatchStageHandler` for review specialists, and by #174's review-item
+  pass:
+  1. If `generation` is no longer the latest, cancel the job as superseded.
+  2. Write `helm/review` `pending` on `headSha`, with three attempts and
+     backoff. If all fail, the job ends `cancelled` with reason
+     `status_write_failed`. The dispatch is put back in the review-dispatch
+     outbox with its generation, and the record stays `pending` (spec
+     criterion 7). The pass does not start.
+  3. Remove the label, set `pass.startedAt` and `pass.deadlineAt`.
+- **`completePass(generation, approval)`**, called by `runDispatchJob` with
+  the loop result, or with `pass_error` when the job throws:
+  - a superseded or stale result goes to `superseded`;
+  - `clean` gives `state: success` with `reviewedSha`. Then status
+    `success` on that SHA, then the label;
+  - every other verdict except `deferred` gives `state: failure` with the
+    reason. Then status `failure` with the reason text, then the label is
+    removed;
+  - `deferred` leaves the record `pending` and the pass open. The outbox
+    intent carries the generation. A resume continues the same generation
+    if it is still the latest; otherwise it is superseded. When
+    `sweepExpiredPendingExternalReviews` drops the intent, the generation
+    closes with `reviewer_timeout`.
+- **`onSynchronize(pr, headSha, sender)`**:
+  - if `headSha` is in the open pass's `ownPushes`, only `headSha` moves;
+    the pass reviews it next (`onReviewHead`);
+  - otherwise `lifecycle` increments, `state` becomes `pending` with reason
+    `new_head`, and the open pass, if any, is left to finish and be
+    superseded.
+
+  Either way Helm writes `pending` on the new head right away, even if that
+  SHA already has `success` from another lifecycle or PR, and removes the
+  label (spec criteria 5 and 9). The existing scheduling logic then runs
+  unchanged and queues a pass where it does today.
+- **`reconcileMirrors(pr)`**, used by the retry sweep: from the record
+  alone it re-derives the wanted status (state on `reviewedSha` for results,
+  `pending` on `headSha` otherwise) and the wanted label (present only for
+  `success` with `reviewedSha === headSha`), and writes what differs. It is
+  idempotent.
+- **`getApproval(owner, repo, n)`** returns the record for readers.
+
+**Retry sweep.** An interval in the API process (60 s, started next to the
+existing startup work in `apps/api/src/index.ts`) does three things:
+
+- reconciles records whose last mirror write failed, with exponential
+  backoff capped at 15 minutes;
+- replays outbox dispatches held back by a failed `pending` write, once the
+  write succeeds;
+- abandons passes past their deadline.
+
+### Pass timeout and abandonment
+
+The spec counts an abandoned pass as finished for scheduling, which needs a
+deadline that does not exist today (fact 9).
+
+- `pass.deadlineAt = startedAt + review.loop.pass_timeout_sec`. The setting
+  is optional in the product config schema
+  (`packages/shared/src/config/product-schema.ts`), with a default of 10800 s
+  (3 hours): five cycles of three reviewers and a remediation, plus the
+  external wait. The default is listed as an open decision.
+- **Abandonment** (retry sweep): the job is marked `error` with
+  `abandoned: pass timeout`, and the generation closes with
+  `pass_timeout`. The record gets `failure`, the status `failure`, and the
+  label is removed.
+- `JobStore` gains an `abandoned` flag on the job. `createJobIfNoRunning`
+  treats an abandoned job as not running, so the next pass can start (spec:
+  at most one pass at a time, abandoned counts as finished). The final
+  `updateJob` of an abandoned job's late completion keeps `status` and
+  `error` and only appends a `lateResult`. Its approval result reaches
+  `completePass` and is superseded by single assignment.
+- **Restart.** After `reconcileOrphanedJobs`, open passes of the jobs it
+  marked are closed with `pass_interrupted` (record and mirrors as for
+  any failure). Nothing is re-dispatched automatically, which is today's
+  behaviour for orphaned jobs.
+
+### Dedupe per lifecycle
+
+A push back to an earlier SHA must get a new pass (spec criterion 9), but
+`createJobIfNoRunning` dedupes on `targetRevision` (fact 8). It gains an
+optional `dedupeKey` argument, defaulting to `targetRevision`. Review
+dispatches pass `<sha>#<lifecycle>`. Other dispatches are unchanged. This is
+the same argument #174's plan adds (keyed there by request). Whichever item
+ships first adds it, and the other reuses it.
+
+### Commit status `helm/review`
+
+- New helper `setCommitStatus(owner, repo, sha, state, description)`:
+  `POST /repos/{o}/{r}/statuses/{sha}` with `context: 'helm/review'` and no
+  `target_url`, so no instance host leaks onto public repos.
+- Written only by the approval service on: `startPass` (`pending`),
+  `onReviewHead` (`pending`), `onSynchronize` (`pending` on the new head),
+  `completePass` (`success` or `failure` on `reviewedSha`), and
+  `reconcileMirrors`.
+- **A signal, not a gate.** Helm never reads `helm/review` back to decide
+  anything. The dashboard, summaries, Helm Dev and the merge-condition
+  endpoint read the record.
+
+### Label `ready-for-human-review`
+
+- Helm adds it only from `completePass` or `reconcileMirrors`, and only when
+  the record is `success` with `reviewedSha === headSha` for the latest
+  generation. It removes it on queue, start, `synchronize`, `failure`,
+  abandonment and interruption. Removing an absent label counts as success.
+- **Foreign label** (D2). The parser gains a `pull_request_labeled` variant:
+  owner, repo, PR number, head ref and SHA, label name, `sender`. The route
+  acts only on `ready-for-human-review` and only for a PR Helm handles: a
+  record exists, or the head ref is `helm/impl|spec|plan/*` of a known item.
+  - **Sender is not Helm's login.** Helm removes the label and posts one
+    comment on the PR, marked `<!-- helm:foreign-ready-label -->` through
+    the existing `upsertPRCommentByMarker` pattern
+    (`packages/orchestrator/src/specialists/pr-helpers.ts`). Later
+    occurrences update that same comment and do not post another. Then
+    `reconcileMirrors` runs, so if the record is `success` for the current
+    head, Helm re-adds the label as itself.
+  - **Sender is Helm's login.** `reconcileMirrors` alone runs: a label that
+    matches a `success` record stays (spec criterion 6, "Helm's own
+    additions are not removed"); one that does not match is removed without
+    a comment.
+- **Helm's identity** is the token's own login from `GET /user`, cached per
+  process. Where an operator runs Helm with a personal token, a label added
+  by hand from that same account cannot be told apart from Helm's own. The
+  mirror rule still removes it unless the record is `success`, so it never
+  creates approval. The docs state this limit, and the manual check
+  (criterion 13) uses a second account.
+
+### Scope
+
+- **Implementation PRs** (`reviewer-fanout`) and **spec and plan PRs**
+  (`spec-draft-reviewer`, `plan-draft-reviewer`, D3) use the same calls.
+  Artifact records live under the knowledge repo's owner and name.
+  Statuses and labels go to the knowledge repo.
+- **Review items (#174).** The review-item pass calls `queuePass`,
+  `startPass` and `completePass` with `artifact: 'review'`. The #174 plan's
+  ready-label steps become these calls (see "Relationship with #174").
+- PRs Helm's loop does not handle get no record, status or label from Helm.
+  That includes spec and plan PRs when `review.early_loop.enabled` is off.
+- CI is out of scope: `helm/review` reports review only.
+
+### Read API for Helm Dev and the dashboard
+
+- `GET /api/approvals/:owner/:repo/:number` (operator token, ADR-045)
+  returns `{ state, reason, headSha, reviewedSha, generation, updatedAt }`,
+  or `404` when there is no record. Path segments are validated as in the
+  store.
+- `GET /api/products/:slug/items/:externalId` adds `approvals`: the records
+  of the item's PRs (impl, spec, plan), each with `state`, `reviewedSha` and
+  whether a mirror write is pending retry.
+
+### Dashboard
+
+`ItemDetail.tsx` gains a "Review approval" panel per PR: the `helm/review`
+state from the record, the reviewed SHA (short, linking to the commit), the
+reason on failure, and a "GitHub update pending" note while a mirror write
+is retrying (spec criterion 11).
+
+### Agents, prompts and docs
+
+- **Prompts.** One shared line is added to the implementer, remediation,
+  early-remediator, spec and plan remediator, reviewer and adjudicator
+  prompts: agents never apply or remove `ready-for-human-review` and never
+  set `helm/review`. It lives as one exported constant in a new
+  `packages/orchestrator/src/specialists/approval-marker-rule.ts`.
+- **`AGENT.md`**, in "Reviewer loop básico" and the Helm Dev auto-merge
+  section:
+  - agents never apply or remove the label or set the status;
+  - "ready for human review" may only be reported when
+    `GET /api/approvals/...` returns `success` with `reviewedSha` equal to
+    the PR's current head (`gh pr view --json headRefOid`);
+  - Helm Dev's merge condition 2 is that record for the head being merged,
+    replacing the agent-observed `RESULT=clean` (see open decision O1 on
+    when this lands).
+- **`docs/review-labels.md`**: the status and label rules, Helm as the only
+  writer, the foreign-label behaviour and the same-account limit. It also
+  covers how to make `helm/review` a required check (branch protection or
+  ruleset, "Require status checks", context `helm/review`). That section
+  states that the check is a convenience signal, not the approval gate: a
+  SHA shared across PRs carries one status, and a failed write leaves the
+  previous value (D1).
+- `docs/local-dev.md`: the new endpoint and the token permission.
+- `CHANGELOG.md` `[Unreleased]`: Added (status, label lifecycle, endpoint)
+  and Changed (merge condition).
+
+### Relationship with #174
+
+- **Order: #175 first, then #174.** The spec makes #175 own the label
+  lifecycle for every PR the loop handles, including review items. Building
+  it first means #174 only calls it.
+- **Shared code:**
+  - `apps/api/src/services/github-review.ts`: #175 creates it with
+    `addLabel`, `removeLabel`, `helmLogin`, `setCommitStatus` and the marker
+    comment upsert; #174 adds `getPermission` and `latestLabelApplication`;
+  - the `dedupeKey` argument of `createJobIfNoRunning`;
+  - the `pull_request_labeled` parser variant. #174 adds `unlabeled` and
+    `closed` and routes `helm:review`; #175 routes
+    `ready-for-human-review`.
+- **What changes in #174's plan when it is implemented:**
+  - "Queueing removes the ready label" becomes `queuePass`;
+  - "Completion adds the ready label only if…" becomes `completePass`.
+    #174's extra conditions (nothing queued, no decision recorded after
+    start) already make a result superseded, because a queued request is a
+    newer generation;
+  - the cleanup step "remove `ready-for-human-review`" becomes
+    `reconcileMirrors`.
+
+  #174's PR B description records this substitution. This plan does not
+  edit `plans/issue_174.md`.
+- If #174 is implemented first instead, its label code must be routed
+  through this service when #175 lands. That would be extra work, so the
+  recommended order is the one above.
+
+## Tests (mapped to spec acceptance criteria)
+
+| Test file | What it covers | Criteria |
+| --- | --- | --- |
+| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). | 1–5, 7–10 |
+| `review-approval-store.test.ts` (new) | Path validation, atomic writes, per-PR serialization, single assignment of a generation's result, `superseded` cap. | 7, 8, 10 |
+| `webhooks.test.ts` (extended) | `synchronize` from another sender: `pending` on the new head, label removed, existing dispatch logic unchanged. Own push (`ownPushes`): no lifecycle change. `labeled` from a foreign sender: removal and one comment (second occurrence updates it). From Helm's login with a `success` record: kept. Without one: removed, no comment. Other labels and PRs Helm does not handle are ignored. | 5, 6, 9 |
+| `webhook-parser.test.ts` (extended) | The `pull_request_labeled` variant; the existing variants are unchanged. | 6 |
+| `job-store.test.ts` (extended) | `dedupeKey` default equals today's behaviour; an abandoned job does not block a new one; a late update keeps the abandoned status and records `lateResult`. | 8, 9 |
+| `dispatch-scheduler.test.ts` (extended) | Review dispatches call `queuePass` and pass the lifecycle `dedupeKey`; `startPass` failure cancels the job and holds it in the outbox; replay after a successful write; deferred passes keep their generation; an expired intent closes it with `reviewer_timeout`; orphan sweep closes passes with `pass_interrupted`. | 3, 7, 8 |
+| `code-review-loop.test.ts` (extended) | `approval` verdict and `reviewedSha` for each exit: clean, external not configured, fan-out error, each escalation reason, external unavailable, stale external evidence, failed head lookup, deferred. `onReviewHead` and `onBeforeOwnPush` are called in order. Existing assertions unchanged. | 2, 3 |
+| `code-workspace.test.ts`, early-remediator tests (extended) | `onBeforeOwnPush` runs after the commit and before `git push`; absent callback changes nothing. | 4, 5 |
+| `approvals-route.test.ts` (new) | `GET /api/approvals/...`: `401` without token, `400` on invalid segments, `404` without record, record fields; item route includes `approvals`. | 11 |
+| Web test for `ItemDetail` (existing pattern) | The panel shows state, short reviewed SHA, failure reason and retry note. | 11 |
+| Docs check in the docs PR | `docs/review-labels.md` and `AGENT.md` sections exist and match the spec wording on signal vs gate (reviewed by the loop; no test file). | 12 |
+
+Criterion 13 (manual) is run on the deployed instance against a real
+implementation PR. The steps:
+
+1. The status goes from `pending` to `success` and the label appears.
+2. A push removes the label and puts `pending` on the new head.
+3. A label added by hand from a second account is removed and gets one
+   comment.
+
+The steps and links are recorded in the last code PR. Criterion 14 (gate):
+`pnpm install --frozen-lockfile && pnpm lint && pnpm test` green on every PR.
+
+## Sequencing (repo `lhpaul/helm`, base `develop`)
+
+1. **PR A: orchestrator, no behaviour change.**
+   - The `approval` result field with its verdict mapping.
+   - The `onReviewHead` and `onBeforeOwnPush` callbacks in the loop,
+     `pushReviewerPatches` and the early-remediator push.
+   - The shared prompt line.
+   - Mergeable on its own: nothing reads the new field yet.
+2. **PR B: API (the security-relevant PR, second independent reviewer).**
+   - Approval store and service, `github-review.ts`.
+   - Scheduler and job-store integration: `queuePass` and `startPass`
+     calls, `dedupeKey`, deadline, abandonment, fencing, orphan handling.
+   - The parser variant and the `synchronize` and `labeled` route changes.
+   - The retry sweep, `review.loop.pass_timeout_sec` in the config schema,
+     and the read endpoints.
+3. **PR C: dashboard and docs.**
+   - `ItemDetail` panel, `docs/review-labels.md`, `docs/local-dev.md`.
+   - `AGENT.md` agent rules, and the merge-condition change as O1 decides.
+   - The manual criterion 13 record.
+4. **helm-knowledge (small PR):**
+   - an ADR (next free number, ADR-049) recording the server-owned marker,
+     the record as the gate and the status as a signal;
+   - `operations/onboarding-product.md`: the token's commit-status
+     permission and running the label script on the knowledge repo.
+
+Each code PR carries its CHANGELOG fragment under `[Unreleased]`. #174's
+code starts after PR B is merged.
+
+## Stop conditions
+
+Stop and ask the owner if:
+
+- a loop exit cannot be mapped to a verdict without changing review
+  behaviour (fan-out, remediation, stop rules or adjudication);
+- the GitHub token on the deployed instance cannot write commit statuses
+  and the fix needs a credential or permission change;
+- the `synchronize` webhook can arrive for Helm's own push before
+  `onBeforeOwnPush` is recorded. This would make Helm's own remediation
+  supersede its own pass;
+- abandonment or fencing needs a change to how non-review jobs run;
+- an existing test has to change its expected behaviour;
+- a dependency is needed;
+- the risk turns out high.
+
+## Open decisions for the owner
+
+- **O1 — When Helm Dev's merge condition switches to the record.** Before
+  #174 ships, PRs that Helm Dev opens on `feature/*` or `fix/*` branches are
+  not handled by Helm's loop, so they get no record. Switching the merge
+  condition in PR C would stop Helm Dev from auto-merging anything until
+  #174 ships.
+  - **A (recommended).** PR C adds the agent rules now and states the new
+    merge condition, effective once #174 ships. Until then Helm Dev keeps
+    `RESULT=clean` from the local reviewer and never applies the label
+    itself. #174's docs PR switches the condition.
+  - **B.** Switch now. Helm Dev escalates every merge to the owner until
+    #174 ships.
+  - **C.** Implement #174 before #175's docs PR, then switch.
+- **O2 — Default pass timeout.** 10800 s (3 hours), overridable per product
+  with `review.loop.pass_timeout_sec`. A shorter default abandons slow
+  external reviews sooner. A longer one keeps a hung pass blocking the PR
+  longer.
