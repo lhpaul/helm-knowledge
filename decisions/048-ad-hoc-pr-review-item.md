@@ -54,7 +54,8 @@ Reviewing such a PR in Helm means accepting things Helm has not had so far:
   (no forks), and a stored grant exists from someone with write, maintain or
   admin permission. The label alone never grants anything, because GitHub's
   triage role can add labels without write permission. The grant is the
-  sender's permission, checked through the GitHub API when the `labeled`
+  permission of the user who made the latest label application, checked
+  through the GitHub API when the `labeled`
   event is handled, or the operator through the API. A grant is bound to one
   application of the label: if the label was removed and re-added since, the
   old grant is invalid. It is re-checked before

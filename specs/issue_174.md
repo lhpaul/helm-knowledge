@@ -120,20 +120,27 @@ Actions fall into two kinds, treated differently:
 GitHub lets users with only the triage role add labels, so the presence of the
 label never authorizes anything by itself.
 
-- **Grant.** A `helm:review` `labeled` event grants a review only if its
-  `sender` has write, maintain or admin permission on the repository, checked
-  through the GitHub API when the event is handled. An API request grants as
+- **Grant.** A `helm:review` `labeled` event triggers an evaluation of the
+  latest `helm:review` application on the PR. A review is granted only if
+  that application's actor (the user who added the label) has write,
+  maintain or admin permission on the repository, checked through the GitHub
+  API when the event is handled. The webhook delivery does not identify which
+  application produced it, so Helm never relies on the delivery's `sender`
+  to attribute one. An API request grants as
   the operator. Helm stores the grant on the review item with the login and
   the time.
 - **Bound to one label application.** A grant is valid only for the
-  `helm:review` application it came from. A `labeled` event's grant is bound
-  to that event. An API grant is bound to the latest application at the time
-  of the call. Under the state rule, before queueing or starting a pass and
+  `helm:review` application it came from. A label grant is bound to the
+  latest application at the time it is evaluated and credited to that
+  application's actor. One application yields at most one grant and one
+  request, however many deliveries refer to it. An API grant is bound to the
+  application the API created or observed (see "Trigger"). Under the state rule, before queueing or starting a pass and
   before adding the ready label, Helm confirms from GitHub that the latest
   `helm:review` application on the PR is the bound one. If the label was
-  removed and re-added since, by anyone, the old grant is invalid. A delayed
-  event from an authorized sender therefore cannot authorize a later
-  application, and the later application needs its own grant. How
+  removed and re-added since, by anyone, the old grant is invalid. A later
+  application is granted only on its own actor's permission, so a delayed
+  event can never authorize an application by an actor without write
+  permission. How
   applications are identified and read from GitHub (for example the PR's
   issue events) is a plan decision; if that read fails, Helm takes no
   granting action.
@@ -149,8 +156,8 @@ label never authorizes anything by itself.
     arrives after a newer authorized application. It must not clear the
     newer grant or drop its work. Cleanup follows the current state, per the
     state rule.
-- **Refusal.** A `labeled` event whose sender lacks permission, or whose
-  permission lookup fails, grants nothing. Helm comments once and removes the
+- **Refusal.** If the latest application's actor lacks permission, or the
+  permission lookup fails, nothing is granted. Helm comments once and removes the
   label.
 - **Revalidation.** Before every pass starts, including passes queued by a
   `synchronize` event, Helm re-checks the stored grantee's current
@@ -266,7 +273,7 @@ product decisions ([ADR-037](../decisions/037-review-adjudicator.md)):
 Each criterion is covered by an automated test unless marked *manual*.
 
 1. **Label trigger.** A signed `pull_request` `labeled` event adding
-   `helm:review` to an eligible PR, from a sender with write permission,
+   `helm:review` to an eligible PR, by a user with write permission,
    creates (or reuses) the review item, stores the grant and queues exactly
    one pass at the PR's current head, read from GitHub when the event is
    handled (not the SHA in the payload). Re-delivery of the same webhook delivery
@@ -277,7 +284,8 @@ Each criterion is covered by an automated test unless marked *manual*.
    stated visible effect:
    - repo not in the registry: ignored, logged, no comment;
    - fork head: comment, no pass;
-   - sender without write permission (for example triage only), or a failed
+   - label added by a user without write permission (for example triage
+     only), or a failed
      permission lookup: comment, label removed, no pass (fails closed);
    - any head starting with `helm/` (including names other than
      `helm/spec/`, `helm/plan/` and `helm/impl/`): comment, no pass;
