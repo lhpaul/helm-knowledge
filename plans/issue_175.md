@@ -138,7 +138,7 @@ The record:
 | `state` | `pending`, `success` or `failure`. |
 | `reason` | Failure reason code (below), or why the record is `pending`. |
 | `reviewedSha` | For `success` and `failure`: the head the pass reviewed. |
-| `pass` | Latest generation's pass: `queuedAt`, `startedAt`, `deadlineAt`, `jobId`, `ownPushes` (SHAs the pass pushed itself), `closed` (a result or abandonment was recorded). |
+| `pass` | Latest generation's pass: `queuedAt`, `startedAt`, `deadlineAt`, `jobId`, `lifecycle` (the record's `lifecycle` when the pass was queued), `ownPushes` (SHAs the pass pushed itself), `closed` (a result or abandonment was recorded). |
 | `mirror` | Last status and label writes: `{ sha, state, generation, ok, attempts, nextAttemptAt }` for the status and `{ applied, ok, attempts }` for the label. |
 | `superseded` | Late or stale results: `generation`, result, reviewed SHA, time. Last 20. |
 | `foreignLabelComment` | Id of the one comment posted for foreign labels (D2). |
@@ -206,24 +206,55 @@ Two optional callbacks are added to `RunCodeReviewLoopParams` and threaded
 through `dispatchStageHandler` options, like `onExternalReviewPending`:
 
 - `onReviewHead(sha)`: called before each fan-out cycle with the head it
-  will review. The API moves the record's `headSha` within the same
-  generation and writes `pending` on that SHA.
+  will review. The API writes `pending` on that SHA and moves the record's
+  `headSha` within the same generation, but only if the pass is still
+  bound (below) and `sha` is the head the pass was queued for or one of its
+  `ownPushes`. Any other SHA means someone else pushed: the call is refused
+  and the pass is marked unbound.
 - `onBeforeOwnPush(sha)`: called by `pushReviewerPatches` and the
   early-remediator push after the commit and before `git push`. The API adds
   the SHA to `pass.ownPushes` and awaits the write, so the `synchronize`
-  webhook for Helm's own push always finds it.
+  webhook for Helm's own push always finds it. It is refused for an unbound
+  pass.
+
+**Lifecycle fencing.** A pass is bound to its generation and to the
+`lifecycle` captured when it was queued (`pass.lifecycle`). Once a
+`synchronize` from anyone but the pass itself increments the record's
+`lifecycle`, the pass is unbound for good. `onReviewHead`,
+`onBeforeOwnPush` and `completePass` from an unbound pass change nothing,
+and its result is superseded. A pass that kept running after an external
+push can therefore never move the record to the new head or approve it,
+even if it reviews that head later. The new lifecycle needs a new
+generation.
 
 Tracked items that pass no callbacks behave exactly as today.
 
 ### Approval service (new `apps/api/src/services/review-approval.ts`)
 
 All writes to the record and its mirrors go through this service. Each
-operation writes the record first, then the status, then the label. A
-mirror write runs only if, after re-reading the record, the operation's
-generation is still the latest and its SHA is still `headSha`.
+operation writes the record first, then the status, then the label.
 
-- **`queuePass`** as above, then removes the label (best effort; a failure
-  is recorded and retried).
+**Mirror fencing.** A check before a GitHub call does not fence the call
+itself: an invalidation can land while an older `success` write is in
+flight. So the service never sends a mirror write from the operation that
+requested it. It works like this:
+
+- record mutations go through the per-PR record queue and take effect at
+  once. The gate is correct as soon as the record is written, which keeps
+  spec criterion 10;
+- every mirror write for a PR runs on a second per-PR queue, the mirror
+  queue, one at a time. After each record mutation the service enqueues
+  `reconcileMirrors(pr)` there;
+- `reconcileMirrors` reads the **latest** record when it runs, not the one
+  that requested it, and writes the status and label that record implies.
+
+An invalidation that lands during an older `success` write therefore
+enqueues a reconcile that runs after that write finishes. The reconcile
+writes `pending` and removes the label, so GitHub ends in the invalidated
+state. The single API process is the only writer, as for `JobStore`.
+
+- **`queuePass`** as above. Its mirror reconcile removes the label (a
+  failure is recorded and retried).
 - **`startPass(generation)`**, called by `runDispatchJob` before
   `dispatchStageHandler` for review specialists, and by #174's review-item
   pass:
@@ -381,10 +412,12 @@ is retrying (spec criterion 11).
 
 ### Agents, prompts and docs
 
-- **Prompts.** One shared line is added to the implementer, remediation,
+- **Prompts.** One shared rule is added to the implementer, remediation,
   early-remediator, spec and plan remediator, reviewer and adjudicator
   prompts: agents never apply or remove `ready-for-human-review` and never
-  set `helm/review`. It lives as one exported constant in a new
+  set `helm/review`, and they may report a PR as ready for human review
+  only when Helm's approval record is `success` for the PR's current head
+  and latest generation; otherwise they report it as not approved. It lives as one exported constant in a new
   `packages/orchestrator/src/specialists/approval-marker-rule.ts`.
 - **`AGENT.md`**, in "Reviewer loop básico" and the Helm Dev auto-merge
   section:
@@ -438,7 +471,7 @@ is retrying (spec criterion 11).
 
 | Test file | What it covers | Criteria |
 | --- | --- | --- |
-| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). | 1–5, 7–10 |
+| `review-approval.test.ts` (new) | Service against a fake GitHub client with scripted failures: `startPass` writes `pending` and removes the label; clean result sets `success` and adds the label; every failure reason sets `failure` with its description and no label; result after a newer head writes nothing on the old SHA and leaves the new head `pending`; `pending` write failure keeps the pass queued and the record `pending` over a previous `success`; failed result write leaves the record correct and the sweep retries; abandoned generation, newer generation fails, late clean result is superseded and writes nothing; push back to an SHA with `success` from this or another PR leaves the record `pending`; queuing over `success` writes `pending` before any GitHub call (call-order spy). Interleavings with a controllable fake: an invalidation (queue or foreign `synchronize`) lands while an older `success` status and label write is in flight, and GitHub ends with `pending` and no label. A pass that kept running after a foreign push calls `onReviewHead` with the new SHA and then completes clean: the record stays `pending` for the new lifecycle and the result is superseded. | 1–5, 7–10 |
 | `review-approval-store.test.ts` (new) | Path validation, atomic writes, per-PR serialization, single assignment of a generation's result, `superseded` cap. | 7, 8, 10 |
 | `webhooks.test.ts` (extended) | `synchronize` from another sender: `pending` on the new head, label removed, existing dispatch logic unchanged. Own push (`ownPushes`): no lifecycle change. `labeled` from a foreign sender: removal and one comment (second occurrence updates it). From Helm's login with a `success` record: kept. Without one: removed, no comment. Other labels and PRs Helm does not handle are ignored. | 5, 6, 9 |
 | `webhook-parser.test.ts` (extended) | The `pull_request_labeled` variant; the existing variants are unchanged. | 6 |
@@ -446,6 +479,7 @@ is retrying (spec criterion 11).
 | `dispatch-scheduler.test.ts` (extended) | Review dispatches call `queuePass` and pass the lifecycle `dedupeKey`; `startPass` failure cancels the job and holds it in the outbox; replay after a successful write; deferred passes keep their generation; an expired intent closes it with `reviewer_timeout`; orphan sweep closes passes with `pass_interrupted`. | 3, 7, 8 |
 | `code-review-loop.test.ts` (extended) | `approval` verdict and `reviewedSha` for each exit: clean, external not configured, fan-out error, each escalation reason, external unavailable, stale external evidence, failed head lookup, deferred. `onReviewHead` and `onBeforeOwnPush` are called in order. Existing assertions unchanged. | 2, 3 |
 | `code-workspace.test.ts`, early-remediator tests (extended) | `onBeforeOwnPush` runs after the commit and before `git push`; absent callback changes nothing. | 4, 5 |
+| Prompt tests of the listed specialists (extended) | Each prompt contains the shared approval-marker rule, including the readiness-report condition. | 12 |
 | `approvals-route.test.ts` (new) | `GET /api/approvals/...`: `401` without token, `400` on invalid segments, `404` without record, record fields; item route includes `approvals`. | 11 |
 | Web test for `ItemDetail` (existing pattern) | The panel shows state, short reviewed SHA, failure reason and retry note. | 11 |
 | Docs check in the docs PR | `docs/review-labels.md` and `AGENT.md` sections exist and match the spec wording on signal vs gate (reviewed by the loop; no test file). | 12 |
