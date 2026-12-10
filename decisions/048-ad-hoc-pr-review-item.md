@@ -59,8 +59,12 @@ Owner defaults:
   remediation).
 - **D2:** findings-only by default. Remediation runs only while
   `helm:review-fix` is present.
-- **D3:** removing and re-adding `helm:review` does not reset the lifetime
-  budget. Only an explicit operator action resets it.
+- **D3:** the ADR-042 ledger applies unchanged and counts completed
+  remediation passes only. Removing and re-adding `helm:review` or
+  `helm:review-fix` does not reset it. Only the operator reset in ADR-042 §7
+  does. After exhaustion, passes run findings-only. Findings-only passes do
+  not use the ledger, and their cost is bounded at one pass per explicit
+  request or new head.
 - **D4:** this ADR is accepted before the plan.
 
 ## Options

@@ -42,8 +42,17 @@ result is posted on the PR. Helm never merges.
   no operator token are needed on the requesting machine.
 - A secondary trigger, `POST /api/reviews` with a PR URL behind the operator
   token ([ADR-045](../decisions/045-api-operator-auth.md)), does the same
-  thing for the dashboard and scripts. It applies the label so both paths
-  converge on a single state.
+  thing for the dashboard and scripts. If `helm:review` is absent, the API
+  adds it and the resulting `labeled` event queues the pass, so both paths
+  converge on a single state. If the label is already present, no new
+  `labeled` event will arrive, so the API runs the eligibility checks itself
+  (the operator is the requester) and queues the pass directly.
+- **Explicit requests.** Each explicit request queues one pass at the PR's
+  current head, unless a pass for that head is already queued or running. An
+  explicit request is a new `labeled` event (a re-delivery of the same
+  webhook delivery does not count) or an API call. A request at a head that
+  already has a completed pass runs a fresh pass, because reviewers are not
+  deterministic and the owner asked again.
 - Removing `helm:review` cancels a queued pass and stops further passes. A
   pass that is already running finishes and posts its result.
 
@@ -59,9 +68,10 @@ result is posted on the PR. Helm never merges.
    permission on the repository, checked through the GitHub API at trigger
    time. Otherwise Helm comments once that the request was refused and
    removes the label.
-4. The head branch is not a Helm workflow branch (`helm/spec/*`, `helm/plan/*`,
-   `helm/impl/*`). Those already have a review loop. Helm comments that the
-   request is redundant and does nothing else.
+4. The head branch does not start with `helm/`. That prefix is reserved for
+   Helm's own branches (`helm/spec/*`, `helm/plan/*`, `helm/impl/*` and any
+   future ones), which belong to Helm's workflow. Helm comments that the
+   request is refused and does nothing else.
 5. The head branch is not `release/*`, matching ADF's release exemption. Helm
    comments and does nothing else.
 
@@ -111,10 +121,19 @@ never reported as passed.
   loop runs as it does for tracked items: remediation pushes fix commits to
   the PR branch, then a re-review runs, under the same stop rules and
   budgets.
-- **Budget.** Ad-hoc passes count against the item's lifetime budget
-  (`max_cycles_cumulative`). Exhausting it, or the no-progress rule, posts the
-  `helm:review-loop-escalation` comment and stops passes until the label is
-  removed and added again (see D3).
+- **Budget.** The ADR-042 ledger applies unchanged. `cyclesTotal` counts
+  completed remediation passes only, and `max_cycles`,
+  `max_cycles_cumulative`, the no-progress rule and the post-exhaustion
+  review probe behave as they do for tracked items. Findings-only passes run
+  no remediation, so they never touch the ledger. Their cost is bounded
+  instead by at most one pass per explicit request or new head, with
+  superseded queued heads dropped.
+- **Exhaustion.** When the lifetime budget or the no-progress rule escalates,
+  Helm posts the `helm:review-loop-escalation` comment and stops dispatching
+  remediation for the item. Later passes (new heads or explicit requests) run
+  findings-only even if `helm:review-fix` is present, and say so in the
+  summary. Removing and re-adding either label does not reset the ledger
+  (D3). Only the operator reset defined in ADR-042 §7 does.
 
 ### Outcome
 
@@ -136,9 +155,11 @@ never reported as passed.
   runs only while `helm:review-fix` is present. It pushes from the Helm host
   to a branch the owner may still be editing on another machine, so the owner
   pulls before continuing.
-- **D3 — Budget on re-request.** Removing and re-adding `helm:review` does
-  not reset the lifetime budget (same as ADR-042). Only an explicit operator
-  action resets it.
+- **D3 — Budget on re-request.** Removing and re-adding `helm:review` or
+  `helm:review-fix` does not reset the lifetime budget (same as ADR-042).
+  Only the operator reset in ADR-042 §7 does. The budget counts remediation
+  passes only, so after exhaustion the owner can still get findings-only
+  reviews.
 - **D4 — ADR.** [ADR-048](../decisions/048-ad-hoc-pr-review-item.md) records
   the review item kind and the label trust rule, and is accepted before the
   plan.
@@ -150,21 +171,27 @@ Each criterion is covered by an automated test unless marked *manual*.
 1. **Label trigger.** A signed `pull_request` `labeled` event adding
    `helm:review` to an eligible PR creates (or reuses) the review item and
    queues exactly one pass at the event's head SHA. Re-delivery of the same
-   event does not queue a second pass.
+   webhook delivery does not queue a second pass. Removing and re-adding the
+   label at a head with a completed pass queues one fresh pass. A request
+   while a pass for the same head is queued or running queues nothing.
 2. **Eligibility.** Each case below queues no pass and runs no agent, with the
    stated visible effect:
    - repo not in the registry: ignored, logged, no comment;
    - fork head: comment, no pass;
    - sender without write permission, or permission lookup failure: comment,
      label removed, no pass (fails closed);
-   - `helm/*` head: comment, no pass;
+   - any head starting with `helm/` (including names other than
+     `helm/spec/`, `helm/plan/` and `helm/impl/`): comment, no pass;
    - `release/*` head: comment, no pass;
    - closed PR: no pass.
 3. **Other labels ignored.** `labeled` events for other labels do not create
    items or passes.
 4. **API trigger.** `POST /api/reviews` with a valid PR URL and the operator
-   token applies the label and leads to the same item and pass as the label
-   path. Without the token it gets `401` (ADR-045). An invalid or ineligible
+   token on a PR without `helm:review` adds the label, and the resulting
+   `labeled` event leads to the same item and a single pass. On a PR that
+   already has the label, it runs the eligibility checks and queues one pass
+   at the current head directly (or none if one is queued or running for that
+   head). Without the token it gets `401` (ADR-045). An invalid or ineligible
    URL gets `4xx` with a reason and creates nothing.
 5. **No tracker writes.** Creating, reviewing and ending a review item makes
    no call to the issue-tracker adapter.
@@ -186,10 +213,12 @@ Each criterion is covered by an automated test unless marked *manual*.
 11. **Remediation opt-in** (D2). With `helm:review-fix`, the loop
     runs remediation and re-review under the existing stop rules. Without the
     label, the remediation specialist is never dispatched.
-12. **Budget.** Passes increment the item's ledger. When the budget or the
-    no-progress rule triggers, Helm posts the escalation comment and does
-    not queue further passes until the label is removed and re-added. Per D3,
-    that does not reset the ledger.
+12. **Budget.** Findings-only passes leave the ADR-042 ledger unchanged.
+    Completed remediation passes increment `cyclesTotal` exactly as for
+    tracked items, and the post-exhaustion probe behaves as in ADR-042. After
+    an escalation, later passes run no remediation even with
+    `helm:review-fix`, and the summary says so. Removing and re-adding either
+    label leaves `cyclesTotal` unchanged.
 13. **Cancel.** Removing `helm:review` drops queued passes. A running pass
     completes and posts its result.
 14. **End.** A `closed` event (merged or not) ends the item and drops queued
