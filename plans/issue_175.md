@@ -152,8 +152,8 @@ The record:
   criterion 10). It is called wherever a review pass is queued:
   `scheduleItemDispatch` and `persistReviewDispatchIntent` for
   `reviewer-fanout`, `spec-draft-reviewer` and `plan-draft-reviewer`, and
-  #174's review-item queue. A dispatch refused as a duplicate of a running
-  pass for the same lifecycle queues nothing.
+  #174's review-item queue. A dispatch refused as a duplicate (same
+  dedupe key, see "Dedupe per lifecycle") queues nothing.
 - **Single assignment.** A generation's result slot takes one value. The
   first of: the pass result, abandonment after its deadline, or the restart
   orphan sweep. Any later result for that generation, and any result for a
@@ -417,12 +417,30 @@ deadline that does not exist today (fact 9).
 
 ### Dedupe per lifecycle
 
-A push back to an earlier SHA must get a new pass (spec criterion 9), but
+A push back to an earlier SHA must get a new pass (spec criterion 9). A
+second request on an unchanged head must not be dropped either. But
 `createJobIfNoRunning` dedupes on `targetRevision` (fact 8). It gains an
-optional `dedupeKey` argument, defaulting to `targetRevision`. Review
-dispatches pass `<sha>#<lifecycle>`. Other dispatches are unchanged. This is
-the same argument #174's plan adds (keyed there by request). Whichever item
-ships first adds it, and the other reuses it.
+optional `dedupeKey` argument, defaulting to `targetRevision`, and review
+dispatches pass `<sha>#<lifecycle>#<request>`:
+
+- `<request>` is `sync` for a dispatch caused by a `synchronize`. Webhook
+  redeliveries of the same push then collapse into one pass, which is
+  today's duplicate protection.
+- Every explicit request gets its own key, so it is never mistaken for an
+  earlier pass on the same head:
+  - a manual dispatch (`POST` dispatch route) and the outbox replay of a
+    new request: a fresh id per request;
+  - a settled-decision or accepted-finding re-dispatch: `decision:<id>`;
+  - #174's label or API request: its request key.
+- A resume of a deferred or held pass reuses that pass's key and
+  generation. It continues the pass and is not a new request.
+
+`queuePass` is called only after the dedupe accepts the dispatch. That is
+a local check, so the record is still written before any GitHub call
+(criterion 10). A refused duplicate creates no generation and leaves the
+record as it is. Other dispatches are unchanged. #174's plan adds the same
+argument, keyed there by request. Whichever item ships first adds it, and
+the other reuses it.
 
 ### Commit status `helm/review`
 
@@ -511,8 +529,9 @@ is retrying (spec criterion 11).
     `GET /api/approvals/...` returns `success` with `reviewedSha` equal to
     the PR's current head (`gh pr view --json headRefOid`);
   - Helm Dev's merge condition 2 is that record for the head being merged,
-    replacing the agent-observed `RESULT=clean` (see open decision O1 on
-    when this lands).
+    replacing the agent-observed `RESULT=clean`. It applies as soon as
+    PR C merges (open decision O1 covers the effect on Helm Dev's own PRs
+    until #174 ships).
 - **`docs/review-labels.md`**: the status and label rules, Helm as the only
   writer, the foreign-label behaviour and the same-account limit. It also
   covers how to make `helm/review` a required check (branch protection or
@@ -579,7 +598,7 @@ it cannot know whether the pass is approved.
 | `webhooks.test.ts` (extended) | Foreign `synchronize` (any sender, including a login in `ORCHESTRATOR_SENDER_LOGINS`): `pending` on the new head, label removed, and a dispatch is scheduled, or held in the outbox while a pass runs and replayed when that job ends. With the item outside its review stage the record stays `pending`. Own push (matching `before` and `sha`): no lifecycle change. `labeled` from a foreign sender: removal and one comment (second occurrence updates it). From Helm's login with a `success` record: kept. Without one: removed, no comment. Other labels and PRs Helm does not handle are ignored. | 5, 6, 9 |
 | `webhook-parser.test.ts` (extended) | The `pull_request_labeled` variant; the existing variants are unchanged. | 6 |
 | `job-store.test.ts` (extended) | `dedupeKey` default equals today's behaviour; an abandoned job does not block a new one; a late update keeps the abandoned status and records `lateResult`. | 8, 9 |
-| `dispatch-scheduler.test.ts` (extended) | Review dispatches call `queuePass` and pass the lifecycle `dedupeKey`; `startPass` failure cancels the job and holds it in the outbox; replay after a successful write; deferred passes keep their generation; an expired intent closes it with `reviewer_timeout`; orphan sweep closes passes with `pass_interrupted`; a review job's end replays the item's outbox dispatch. | 3, 7, 8 |
+| `dispatch-scheduler.test.ts` (extended) | Review dispatches call `queuePass` after the dedupe accepts and pass `<sha>#<lifecycle>#<request>`; a redelivered `synchronize` creates one pass, while a second manual or decision request on an unchanged head after a completed pass creates a new generation and runs; `startPass` failure cancels the job and holds it in the outbox; replay after a successful write; deferred passes keep their generation; an expired intent closes it with `reviewer_timeout`; orphan sweep closes passes with `pass_interrupted`; a review job's end replays the item's outbox dispatch. | 3, 7, 8 |
 | `code-review-loop.test.ts` (extended) | `approval` verdict and `reviewedSha` for each exit: clean, external not configured, fan-out error, each escalation reason, external unavailable, stale external evidence, failed head lookup, deferred. `onReviewHead` and `onBeforeOwnPush` are called in order. When `onReviewHead` reports `held`, the loop returns `held` without running any reviewer on that head. Existing assertions unchanged. `summary.test.ts`: the verdict line names the reviewed SHA, the fixed "not approval" line is present, and no text says the PR is ready or approved. | 2, 3 |
 | `code-workspace.test.ts`, early-remediator tests (extended) | `onBeforeOwnPush` runs after the commit and before `git push`; absent callback changes nothing. | 4, 5 |
 | `review-approval.test.ts`, summary cases | `completePass` upserts the "Approval" line from the record: `success` at the SHA or `failure` with its reason; nothing for a superseded result; a failed upsert is retried. | 2, 3, 4 |
@@ -618,7 +637,7 @@ The steps and links are recorded in the last code PR. Criterion 14 (gate):
      and the read endpoints.
 3. **PR C: dashboard and docs.**
    - `ItemDetail` panel, `docs/review-labels.md`, `docs/local-dev.md`.
-   - `AGENT.md` agent rules, and the merge-condition change as O1 decides.
+   - `AGENT.md` agent rules and the new merge condition (timing per O1).
    - The manual criterion 13 record.
 4. **helm-knowledge (small PR):**
    - an ADR (next free number, ADR-049) recording the server-owned marker,
@@ -648,18 +667,19 @@ Stop and ask the owner if:
 
 ## Open decisions for the owner
 
-- **O1 — When Helm Dev's merge condition switches to the record.** Before
-  #174 ships, PRs that Helm Dev opens on `feature/*` or `fix/*` branches are
-  not handled by Helm's loop, so they get no record. Switching the merge
-  condition in PR C would stop Helm Dev from auto-merging anything until
-  #174 ships.
-  - **A (recommended).** PR C adds the agent rules now and states the new
-    merge condition, effective once #174 ships. Until then Helm Dev keeps
-    `RESULT=clean` from the local reviewer and never applies the label
-    itself. #174's docs PR switches the condition.
-  - **B.** Switch now. Helm Dev escalates every merge to the owner until
-    #174 ships.
-  - **C.** Implement #174 before #175's docs PR, then switch.
+- **O1 — Helm Dev merges between #175 and #174.** The spec makes the
+  approval record Helm Dev's merge condition. PR C applies it as written.
+  Before #174 ships, PRs that Helm Dev opens on `feature/*` or `fix/*`
+  branches are not handled by Helm's loop, so they have no record. Helm Dev
+  then cannot auto-merge them and escalates each merge to the owner.
+  - **B (recommended, as the spec says).** Switch the condition in PR C
+    and accept the escalations until #174 ships.
+  - **C.** Hold PR C until #174's PR B is merged, so Helm Dev's PRs can get
+    a record as soon as the condition switches. #175's mechanism (PR A and
+    PR B) still ships first.
+  - **A.** Keep `RESULT=clean` from the local reviewer until #174 ships.
+    This needs an amendment to the spec, because the spec replaces that
+    condition, so the plan does not take it.
 - **O2 — Default pass timeout.** 10800 s (3 hours), overridable per product
   with `review.loop.pass_timeout_sec`. A shorter default abandons slow
   external reviews sooner. A longer one keeps a hung pass blocking the PR
