@@ -63,6 +63,21 @@ The canonical list (`turbo.json`):
 > variable en `undefined`, así que el síntoma es un adapter/runtime que "no ve" su
 > token sin ningún error de arranque.
 
+### GitHub token permissions for review approval
+
+Helm writes the review approval mirrors (the `helm/review` commit status and the
+`ready-for-human-review` label, ADR-049) on every code repository and on the
+knowledge repository. `GITHUB_TOKEN` must be able to write there:
+
+| Token type   | Permission                                                           |
+| ------------ | -------------------------------------------------------------------- |
+| Classic      | `repo`                                                               |
+| Fine-grained | "Commit statuses: write", "Pull requests: write" and "Issues: write" |
+
+Commit statuses are new with lhpaul/helm#175. Without that permission Helm
+cannot write `pending`, so review passes are held and do not start. See the Helm
+repo's `docs/local-dev.md` ("Review approval record").
+
 ---
 
 ## Step 1 — Create the knowledge repo
@@ -81,6 +96,16 @@ Clone it as a sibling of `helm-knowledge`:
 ```bash
 cd ~/projects
 gh repo clone lhpaul/<product-slug>-knowledge
+```
+
+Create the review labels once, from the Helm repo root, for the knowledge
+repository as well as for each code repository. When `review.early_loop` is
+enabled, Helm puts `ready-for-human-review` on spec and plan PRs (see the Helm
+repo's `docs/review-labels.md`):
+
+```bash
+./scripts/ensure-review-labels.sh --repo lhpaul/<product-slug>-knowledge
+./scripts/ensure-review-labels.sh --repo <owner>/<code-repo>
 ```
 
 ---
