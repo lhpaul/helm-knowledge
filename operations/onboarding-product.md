@@ -100,13 +100,21 @@ gh repo clone lhpaul/<product-slug>-knowledge
 
 Create the review labels once, from the Helm repo root, for the knowledge
 repository as well as for each code repository. When `review.early_loop` is
-enabled, Helm puts `ready-for-human-review` on spec and plan PRs (see the Helm
-repo's `docs/review-labels.md`):
+enabled, Helm puts `ready-for-human-review` on spec and plan PRs. The script also
+creates `helm:review`, which asks Helm to review a PR made outside its workflow
+(ADR-048). On an already onboarded repository, run it again before using
+`helm:review`; it only creates missing labels (see the Helm repo's
+`docs/review-labels.md`):
 
 ```bash
 ./scripts/ensure-review-labels.sh --repo lhpaul/<product-slug>-knowledge
 ./scripts/ensure-review-labels.sh --repo <owner>/<code-repo>
 ```
+
+Reviews requested with `helm:review` need no additional webhook subscription. The
+`labeled`, `unlabeled` and `closed` events arrive on the existing "Pull requests"
+subscription of the code repository's GitHub webhook. This is a repository
+webhook, so it also works for personal accounts.
 
 ---
 
