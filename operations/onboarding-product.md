@@ -15,7 +15,8 @@ behaviour differs**:
 | **Organization-owned Project** | `acme-corp/mome-platform` | ✅ Configure org webhook → Helm receives item events automatically | Yes — items update in Helm as soon as they change in GitHub |
 | **Personal-account Project** | `lhpaul/helm-playground` | ❌ GitHub does not expose `projects_v2_item` webhooks for personal accounts | No — run `pnpm --filter @helm/api sync <slug>` manually after changes |
 
-> **For personal accounts:** skip the webhook configuration steps. Use the sync
+> **For personal accounts:** skip the org webhook for Project items (repository
+> webhooks still apply, see Step 1). Use the sync
 > command (Step 4.5) whenever you want to pull the latest item state from GitHub.
 > This is the expected workflow for local development; production deploys should
 > use org-owned Projects.
@@ -111,10 +112,12 @@ creates `helm:review`, which asks Helm to review a PR made outside its workflow
 ./scripts/ensure-review-labels.sh --repo <owner>/<code-repo>
 ```
 
-Reviews requested with `helm:review` need no additional webhook subscription. The
-`labeled`, `unlabeled` and `closed` events arrive on the existing "Pull requests"
-subscription of the code repository's GitHub webhook. This is a repository
-webhook, so it also works for personal accounts.
+Each code repository also needs a GitHub repository webhook to Helm, for personal
+accounts too. If it does not exist yet, create it with content type
+`application/json` and the URL, events and secret listed in
+[production-instance.md](production-instance.md#github). Reviews requested with
+`helm:review` need no additional subscription: the `labeled`, `unlabeled` and
+`closed` events arrive on the existing "Pull requests" subscription.
 
 ---
 
